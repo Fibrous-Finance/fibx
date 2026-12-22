@@ -62,6 +62,35 @@ describe("TokenPicker", () => {
 		m.unmount();
 	});
 
+	it("does not show or restore the previous chain's tokens after a network change", async () => {
+		let releaseBase!: (value: typeof TOKENS) => void;
+		const baseTokens = new Promise<typeof TOKENS>((resolve) => {
+			releaseBase = resolve;
+		});
+		const hyperTokens = {
+			chain: "hyperevm",
+			tokens: [{ symbol: "HYPE", name: "Hyperliquid", address: "0x4", decimals: 18 }],
+		};
+		const app = fakeApp({
+			list_tokens: ({ chain }: { chain?: unknown }) =>
+				chain === "base" ? baseTokens : hyperTokens,
+		});
+		const props = { app, onPick: () => {}, onClose: () => {} };
+		const m = mount(<TokenPicker {...props} chain="base" />);
+		await m.flush();
+
+		m.rerender(<TokenPicker {...props} chain="hyperevm" />);
+		await m.flush();
+		expect(m.text()).toContain("HYPE");
+		expect(m.text()).not.toContain("ETH");
+
+		releaseBase(TOKENS);
+		await m.flush();
+		expect(m.text()).toContain("HYPE");
+		expect(m.text()).not.toContain("ETH");
+		m.unmount();
+	});
+
 	// The list failing is a message in the picker, not a crash of the app.
 	it("explains a failed list instead of an empty box", async () => {
 		const m = mount(

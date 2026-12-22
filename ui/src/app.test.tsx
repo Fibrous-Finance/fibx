@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { FibxApp } from "./app.js";
 import { fakeApp, mount } from "./test-utils.js";
 import type { Snapshot } from "./types.js";
@@ -20,6 +20,10 @@ const BASE: Snapshot = {
 	quote: null,
 	quoteError: null,
 };
+
+afterEach(() => {
+	vi.useRealTimers();
+});
 
 describe("FibxApp", () => {
 	it("renders the whole app from a bare snapshot: header, form, policy", () => {
@@ -147,6 +151,152 @@ describe("FibxApp", () => {
 		m.click("button[data-action=back]");
 		await m.flush();
 		expect(m.container.querySelector("input[data-field=amount]")).not.toBeNull();
+		m.unmount();
+	});
+
+	it("refreshes the selected network when switching away from and back to Base", async () => {
+		const snap = {
+			...BASE,
+			auth: {
+				...BASE.auth,
+				authenticated: true,
+				walletAddress: "0x0363000000000000000000000000000000003d44",
+				sessionType: "walletconnect" as const,
+			},
+			balances: { ETH: "1" },
+		};
+		const app = fakeApp({
+			get_auth_status: ({ chain }: { chain?: unknown }) => ({ ...snap.auth, chain }),
+			get_balance: ({ chain }: { chain?: unknown }) => ({ chain, balances: {} }),
+		});
+		const m = mount(<FibxApp app={app} snapshot={snap} />);
+		const select = m.q<HTMLSelectElement>('select[aria-label="Chain"]');
+
+		select.value = "hyperevm";
+		select.dispatchEvent(new Event("change", { bubbles: true }));
+		await m.flush();
+		select.value = "base";
+		select.dispatchEvent(new Event("change", { bubbles: true }));
+		await m.flush();
+
+		expect(
+			app.calls.filter((call) => call.name === "get_balance").map((call) => call.args.chain)
+		).toEqual(["hyperevm", "base"]);
+		m.unmount();
+	});
+
+	it("ignores a late balance response from the previously selected network", async () => {
+		const snap = {
+			...BASE,
+			auth: {
+				...BASE.auth,
+				authenticated: true,
+				walletAddress: "0x0363000000000000000000000000000000003d44",
+				sessionType: "walletconnect" as const,
+			},
+			balances: { ETH: "1" },
+		};
+		let releaseHyper!: (value: { chain: string; balances: Record<string, string> }) => void;
+		const hyperBalance = new Promise<{ chain: string; balances: Record<string, string> }>(
+			(resolve) => {
+				releaseHyper = resolve;
+			}
+		);
+		const app = fakeApp({
+			get_auth_status: ({ chain }: { chain?: unknown }) => ({ ...snap.auth, chain }),
+			get_balance: ({ chain }: { chain?: unknown }) =>
+				chain === "hyperevm" ? hyperBalance : { chain, balances: { ETH: "2" } },
+		});
+		const m = mount(<FibxApp app={app} snapshot={snap} />);
+		const select = m.q<HTMLSelectElement>('select[aria-label="Chain"]');
+
+		select.value = "hyperevm";
+		select.dispatchEvent(new Event("change", { bubbles: true }));
+		await m.flush();
+		select.value = "base";
+		select.dispatchEvent(new Event("change", { bubbles: true }));
+		await m.flush();
+		expect(m.text()).toContain("2 ETH");
+
+		releaseHyper({ chain: "hyperevm", balances: { ETH: "999" } });
+		await m.flush();
+		expect(m.text()).toContain("2 ETH");
+		expect(m.text()).not.toContain("999 ETH");
+		m.unmount();
+	});
+
+	it("locks network and session controls while a broadcast is being tracked", async () => {
+		vi.useFakeTimers();
+		const quote = {
+			input: "0.001 ETH",
+			output: "~2.45 USDC",
+			rate: "1 ETH ≈ 2450 USDC",
+			chain: "base",
+			slippage: "0.5%",
+			router: "0xr",
+			quote: {
+				fromToken: "ETH",
+				toToken: "USDC",
+				inputAmount: "0.001",
+				outputAmount: "2.45",
+				minReceived: "2.43",
+				slippage: 0.5,
+				usdIn: 2.45,
+				usdOut: 2.45,
+				priceImpact: 0.02,
+				route: [],
+				routerAddress: "0xr",
+				chain: "base",
+			},
+		};
+		const snap: Snapshot = {
+			...BASE,
+			auth: {
+				...BASE.auth,
+				authenticated: true,
+				walletAddress: "0x0363000000000000000000000000000000003d44",
+				sessionType: "walletconnect",
+			},
+			balances: { ETH: "1" },
+			terms: { from: "ETH", to: "USDC", amount: "0.001", slippage: 0.5 },
+			quote,
+		};
+		const app = fakeApp({
+			swap_tokens: ({ simulate }: { simulate?: unknown }) =>
+				simulate
+					? {
+							success: true,
+							mode: "SIMULATION",
+							amountIn: "0.001",
+							amountOut: "2.45",
+							tokenIn: "ETH",
+							tokenOut: "USDC",
+							chain: "base",
+							requiresApproval: false,
+						}
+					: {
+							txHash: "0xh",
+							amountIn: "0.001",
+							amountOut: "2.45",
+							tokenIn: "ETH",
+							tokenOut: "USDC",
+							chain: "base",
+						},
+			get_tx_status: new Error("not mined"),
+		});
+		const m = mount(<FibxApp app={app} snapshot={snap} />);
+
+		m.click("button[data-action=primary]");
+		await vi.advanceTimersByTimeAsync(0);
+		m.click("button[data-action=primary]");
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(m.q<HTMLSelectElement>('select[aria-label="Chain"]').disabled).toBe(true);
+		expect(m.q<HTMLButtonElement>('button[data-action="wallet"]').disabled).toBe(true);
+		m.click("button[data-action=toggle-policy]");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(m.q<HTMLInputElement>('input[aria-label="Rule"]').disabled).toBe(true);
+		expect(m.q<HTMLButtonElement>('button[type="submit"]').disabled).toBe(true);
 		m.unmount();
 	});
 });

@@ -38,6 +38,22 @@ const SIM = {
 	requiresApproval: false,
 };
 
+function quoteFor(terms: typeof TERMS): QuoteResult {
+	if (!("quote" in QUOTE)) throw new Error("test quote must carry a route");
+	return {
+		...QUOTE,
+		input: `${terms.amount} ${terms.from}`,
+		output: `~2.45 ${terms.to}`,
+		quote: {
+			...QUOTE.quote,
+			fromToken: terms.from,
+			toToken: terms.to,
+			inputAmount: terms.amount,
+			slippage: terms.slippage,
+		},
+	};
+}
+
 function form(overrides: Partial<Parameters<typeof SwapForm>[0]> = {}, answers = {}) {
 	const app = fakeApp({ get_quote: QUOTE, swap_tokens: SIM, ...answers });
 	const m = mount(
@@ -60,6 +76,15 @@ describe("SwapForm", () => {
 		const { m } = form();
 		expect(m.text()).toContain("2.45");
 		expect(m.text()).toContain("Hydrex");
+		m.unmount();
+	});
+
+	it("refuses a seeded quote whose executable amount differs from the visible terms", () => {
+		const { m, app } = form({ terms: { ...TERMS, amount: "0.0001" } });
+		expect(m.text()).toContain("The quote is out of date");
+		expect(m.q("button[data-action=primary]").getAttribute("data-intent")).toBe("retry");
+		m.click("button[data-action=primary]");
+		expect(app.calls.filter((c) => c.name === "swap_tokens")).toHaveLength(0);
 		m.unmount();
 	});
 
@@ -105,6 +130,58 @@ describe("SwapForm", () => {
 		await vi.advanceTimersByTimeAsync(450);
 		expect(app.calls.filter((c) => c.name === "get_quote")).toHaveLength(1);
 		expect(app.calls.at(-1)?.args.amount).toBe("0.002");
+		vi.useRealTimers();
+		m.unmount();
+	});
+
+	it("keeps the newest quote when an older request resolves late", async () => {
+		vi.useFakeTimers();
+		let releaseOld!: (value: QuoteResult) => void;
+		const oldQuote = new Promise<QuoteResult>((resolve) => {
+			releaseOld = resolve;
+		});
+		const newest = {
+			...QUOTE,
+			output: "~7.35 USDC",
+			rate: "newest rate",
+			quote: { ...QUOTE.quote, inputAmount: "0.003", outputAmount: "7.35" },
+		};
+		const { m } = form(
+			{},
+			{
+				get_quote: ({ amount }: { amount?: unknown }) =>
+					amount === "0.002" ? oldQuote : newest,
+			}
+		);
+
+		m.type("input[data-field=amount]", "0.002");
+		await vi.advanceTimersByTimeAsync(450);
+		m.type("input[data-field=amount]", "0.003");
+		await vi.advanceTimersByTimeAsync(450);
+		expect(m.text()).toContain("newest rate");
+
+		releaseOld({
+			...QUOTE,
+			output: "~4.90 USDC",
+			rate: "stale rate",
+			quote: { ...QUOTE.quote, inputAmount: "0.002", outputAmount: "4.90" },
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(m.text()).toContain("newest rate");
+		expect(m.text()).not.toContain("stale rate");
+		vi.useRealTimers();
+		m.unmount();
+	});
+
+	it("does not request a quote for an empty or zero amount", async () => {
+		vi.useFakeTimers();
+		const { m, app } = form();
+		m.type("input[data-field=amount]", "");
+		await vi.advanceTimersByTimeAsync(450);
+		m.type("input[data-field=amount]", "0");
+		await vi.advanceTimersByTimeAsync(450);
+		expect(app.calls.filter((c) => c.name === "get_quote")).toHaveLength(0);
+		expect(m.text()).not.toContain("Amount must be a positive number");
 		vi.useRealTimers();
 		m.unmount();
 	});
@@ -155,6 +232,8 @@ describe("SwapForm", () => {
 		for (const sel of [
 			"button[data-action=primary]",
 			"button[data-action=flip]",
+			"button[data-action=pick-from]",
+			"button[data-action=pick-to]",
 			"input[data-field=amount]",
 			"input[data-field=slippage]",
 		]) {
@@ -215,6 +294,49 @@ describe("SwapForm", () => {
 		m.unmount();
 	});
 
+	it("keeps the transaction hash visible when opening the explorer throws", async () => {
+		vi.useFakeTimers();
+		const { m, app } = form(
+			{},
+			{
+				swap_tokens: (args: Record<string, unknown>) =>
+					args.simulate
+						? SIM
+						: {
+								txHash: "0xh",
+								amountIn: "0.001",
+								amountOut: "2.45",
+								tokenIn: "ETH",
+								tokenOut: "USDC",
+								chain: "base",
+							},
+				get_tx_status: {
+					hash: "0xh",
+					status: "confirmed",
+					blockNumber: "1",
+					explorer: "https://x/tx/0xh",
+				},
+			}
+		);
+		app.openLink = async () => {
+			throw new Error("bridge unavailable");
+		};
+		m.click("button[data-action=primary]");
+		await vi.advanceTimersByTimeAsync(0);
+		m.click("button[data-action=primary]");
+		await vi.advanceTimersByTimeAsync(1000);
+		const explorer = Array.from(m.container.querySelectorAll("button")).find((b) =>
+			b.textContent?.includes("View on explorer")
+		);
+		if (!explorer) throw new Error("no explorer button rendered");
+		explorer.click();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(m.text()).toContain("0xh");
+		expect(m.text()).toContain("can't open links");
+		vi.useRealTimers();
+		m.unmount();
+	});
+
 	it("explains a simulate failure in the user's language", async () => {
 		const { m } = form(
 			{},
@@ -254,8 +376,9 @@ describe("SwapForm", () => {
 	// The placeholder is what a re-explained title used to produce: the symbol
 	// was gone by then, and with it the branch that offers the picker.
 	it("offers the picker, with the symbol, when the token is not on the chain", async () => {
+		const terms = { from: "XYZ", to: "USDC", amount: "1", slippage: 0.5 };
 		const { m } = form(
-			{ terms: { from: "XYZ", to: "USDC", amount: "1", slippage: 0.5 }, balances: null },
+			{ terms, quote: quoteFor(terms), balances: null },
 			{
 				swap_tokens: {
 					success: false,
@@ -279,7 +402,10 @@ describe("SwapForm", () => {
 	// else asked for a new one: "You Receive" sat at — until the user retyped
 	// the amount.
 	it("re-quotes when the shell re-seeds the terms with no quote", async () => {
-		vi.useFakeTimers();
+		// Keep this prop/effect integration on the browser's timer queue. Earlier
+		// polling tests deliberately replace that queue, and Preact schedules the
+		// prop-sync effect itself rather than only our 400 ms debounce on it.
+		vi.useRealTimers();
 		const app = fakeApp({ get_quote: QUOTE });
 		const props = {
 			app,
@@ -290,12 +416,12 @@ describe("SwapForm", () => {
 			onPickToken: () => {},
 		};
 		const m = mount(<SwapForm {...props} terms={TERMS} />);
+		await m.flush();
 		m.rerender(<SwapForm {...props} terms={{ ...TERMS, to: "DAI" }} />);
-		await vi.advanceTimersByTimeAsync(450);
+		await new Promise((resolve) => setTimeout(resolve, 450));
 		const quotes = app.calls.filter((c) => c.name === "get_quote");
 		expect(quotes).toHaveLength(1);
 		expect(quotes[0].args.to_token).toBe("DAI");
-		vi.useRealTimers();
 		m.unmount();
 	});
 
@@ -303,10 +429,12 @@ describe("SwapForm", () => {
 	// simply absent. Reading that as unknown sent a zero-balance token
 	// straight into swap_tokens and its eth_estimateGas dump.
 	it("refuses a token the balances map omits entirely, reading it as zero", () => {
+		const terms = { from: "USDC", to: "ETH", amount: "5", slippage: 0.5 };
 		const { m, app } = form({
 			// A quote is seeded, so `short` is the only thing that can be
 			// disabling the button here.
-			terms: { from: "USDC", to: "ETH", amount: "5", slippage: 0.5 },
+			terms,
+			quote: quoteFor(terms),
 			balances: { ETH: "1" },
 		});
 		const button = m.q("button[data-action=primary]") as HTMLButtonElement;

@@ -183,6 +183,12 @@ button.danger:hover {
 button:disabled {
 	opacity: 0.55;
 	cursor: default;
+	pointer-events: none;
+}
+
+.hpill:disabled {
+	opacity: 0.55;
+	cursor: default;
 }
 
 /* Sentence case, in the app's own typeface — an uppercase mono chip reads as

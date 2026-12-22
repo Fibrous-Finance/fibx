@@ -65,6 +65,15 @@ export function explainError(err: unknown, ctx: ErrorContext): Explained {
 		};
 	}
 
+	if (/quote did not match/i.test(message)) {
+		return {
+			title: "The quote is out of date",
+			detail: "Refresh it before simulating or swapping.",
+			severity: "warning",
+			action: "requote",
+		};
+	}
+
 	if (/INSUFFICIENT_OUTPUT_AMOUNT|slippage|price moved/i.test(message)) {
 		return {
 			title: "The price moved",

@@ -11,6 +11,7 @@ describe("the app resource", () => {
 	// document rather than a path or an empty string.
 	it("carries the built document, inlined", () => {
 		expect(appHtml).toContain("data-fibx-app");
+		expect(appHtml).toContain('name="viewport"');
 		expect(appHtml).not.toMatch(/<script[^>]+src=/);
 	});
 

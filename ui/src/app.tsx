@@ -1,4 +1,4 @@
-import { useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
 import type { App } from "@modelcontextprotocol/ext-apps";
 import { callJson } from "./rpc.js";
 import { FibxLockup } from "./logo.js";
@@ -35,33 +35,44 @@ export function FibxApp({ app, snapshot }: { app: App; snapshot: Snapshot }) {
 	// asks first, and is inert until it has.
 	const [confirmingEnd, setConfirmingEnd] = useState(false);
 	const [endingSession, setEndingSession] = useState(false);
+	const [swapLocked, setSwapLocked] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	// Network changes and post-swap refreshes can overlap. Only the newest
+	// request may update the mounted widget; otherwise a slower response from
+	// the previous chain can overwrite the balance for the selected one.
+	const refreshNonce = useRef(0);
 
-	async function refresh() {
+	async function refresh(targetChain = chain) {
+		const nonce = ++refreshNonce.current;
 		try {
-			const a = await callJson<AuthStatus>(app, "get_auth_status", { chain });
+			const a = await callJson<AuthStatus>(app, "get_auth_status", { chain: targetChain });
+			if (nonce !== refreshNonce.current) return;
+			const nextBalances = a.authenticated
+				? (
+						await callJson<{ balances: Record<string, string> }>(app, "get_balance", {
+							chain: targetChain,
+						})
+					).balances
+				: null;
+			if (nonce !== refreshNonce.current) return;
 			setAuth(a);
-			if (a.authenticated) {
-				const b = await callJson<{ balances: Record<string, string> }>(app, "get_balance", {
-					chain,
-				});
-				setBalances(b.balances);
-			} else {
-				setBalances(null);
-			}
+			setBalances(nextBalances);
+			setError(null);
 			void app
 				.updateModelContext({
 					content: [
 						{
 							type: "text",
 							text: a.authenticated
-								? `Wallet connected: ${a.walletAddress} on ${chain}`
+								? `Wallet connected: ${a.walletAddress} on ${targetChain}`
 								: "No wallet connected.",
 						},
 					],
 				})
 				.catch(() => {});
 		} catch (e) {
+			if (nonce !== refreshNonce.current) return;
+			setBalances(null);
 			setError(explainError(e, {}).title);
 		}
 	}
@@ -75,7 +86,9 @@ export function FibxApp({ app, snapshot }: { app: App; snapshot: Snapshot }) {
 		setTerms((cur) => ({ ...defaults, amount: cur.amount, slippage: cur.slippage }));
 		setQuote(null);
 		setQuoteError(null);
-		void refresh();
+		setBalances(null);
+		setError(null);
+		void refresh(next);
 	}
 
 	function picked(side: "from" | "to", t: TokenInfo) {
@@ -112,6 +125,8 @@ export function FibxApp({ app, snapshot }: { app: App; snapshot: Snapshot }) {
 					class="hpill"
 					value={chain}
 					aria-label="Chain"
+					disabled={swapLocked}
+					title={swapLocked ? "Wait for the current swap to finish." : undefined}
 					onChange={(e) => changeChain(e.currentTarget.value)}
 				>
 					{CHAINS.map((c) => (
@@ -125,7 +140,7 @@ export function FibxApp({ app, snapshot }: { app: App; snapshot: Snapshot }) {
 						class="hpill mono"
 						data-action="wallet"
 						title={auth.walletAddress}
-						disabled={endingSession}
+						disabled={endingSession || swapLocked}
 						onClick={() => setConfirmingEnd(true)}
 					>
 						{shortAddress(auth.walletAddress)}
@@ -134,6 +149,7 @@ export function FibxApp({ app, snapshot }: { app: App; snapshot: Snapshot }) {
 					<button
 						class="hpill"
 						data-action="wallet"
+						disabled={swapLocked}
 						onClick={() => setView({ kind: "pairing" })}
 					>
 						Connect
@@ -149,7 +165,7 @@ export function FibxApp({ app, snapshot }: { app: App; snapshot: Snapshot }) {
 					<button
 						class="ghost danger"
 						data-action="end-session"
-						disabled={endingSession}
+						disabled={endingSession || swapLocked}
 						onClick={() => void endSession()}
 					>
 						End session
@@ -157,7 +173,7 @@ export function FibxApp({ app, snapshot }: { app: App; snapshot: Snapshot }) {
 					<button
 						class="ghost"
 						data-action="keep-session"
-						disabled={endingSession}
+						disabled={endingSession || swapLocked}
 						onClick={() => setConfirmingEnd(false)}
 					>
 						Keep
@@ -224,6 +240,7 @@ export function FibxApp({ app, snapshot }: { app: App; snapshot: Snapshot }) {
 					// A settled swap moved the balance the header line and the
 					// shortfall guard are both drawn from.
 					onSettled={refresh}
+					onLockedChange={setSwapLocked}
 				/>
 			)}
 
@@ -232,6 +249,7 @@ export function FibxApp({ app, snapshot }: { app: App; snapshot: Snapshot }) {
 				initial={snapshot.policy}
 				sessionKind={sessionKind}
 				openNonce={policyOpenNonce}
+				writesDisabled={swapLocked}
 			/>
 		</div>
 	);
