@@ -1,4 +1,5 @@
 import { MAX_POLL_ATTEMPTS } from "./status.js";
+import type { Terms } from "./types.js";
 
 export type Hop = { protocol: number; displayName?: string; pool: string };
 
@@ -184,6 +185,32 @@ export function buildSwapArgs(result: QuoteResult, simulate: boolean): Record<st
 				return { amount, from_token, to_token, chain: result.chain };
 			})();
 	return simulate ? { ...base, simulate: true } : base;
+}
+
+function normalizedDecimal(value: unknown): string | null {
+	if (typeof value !== "string") return null;
+	const clean = value.trim().replace(/[$,]/g, "");
+	if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(clean)) return null;
+	const [whole = "0", fraction = ""] = clean.split(".");
+	const normalizedWhole = whole.replace(/^0+(?=\d)/, "") || "0";
+	const normalizedFraction = fraction.replace(/0+$/, "");
+	return normalizedFraction ? `${normalizedWhole}.${normalizedFraction}` : normalizedWhole;
+}
+
+/**
+ * A quote is authority for what swap_tokens will receive, so it must describe
+ * the same terms the user still sees. Request sequencing rejects an older
+ * promise; this also rejects a malformed, cached, or host-supplied response
+ * whose amount, pair, chain, or slippage does not match the request.
+ */
+export function quoteMatchesTerms(result: QuoteResult, terms: Terms, chain: string): boolean {
+	const args = buildSwapArgs(result, false);
+	const same = (a: unknown, b: string) =>
+		typeof a === "string" && a.toLowerCase() === b.toLowerCase();
+	if (!same(args.chain, chain) || !same(result.chain, chain)) return false;
+	if (!same(args.from_token, terms.from) || !same(args.to_token, terms.to)) return false;
+	if (normalizedDecimal(args.amount) !== normalizedDecimal(terms.amount)) return false;
+	return args.slippage === undefined || Number(args.slippage) === terms.slippage;
 }
 
 export type TxPollDecision =

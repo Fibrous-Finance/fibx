@@ -80,6 +80,21 @@ describe("Pairing", () => {
 		m.unmount();
 	});
 
+	it("keeps the QR fallback when opening the wallet link throws", async () => {
+		const app = fakeApp({ connect_wallet: PAIRING, get_connect_status: { status: "pending" } });
+		app.openLink = async () => {
+			throw new Error("bridge unavailable");
+		};
+		const m = mount(<Pairing app={app} onConnected={async () => {}} onCancel={() => {}} />);
+		m.click("button[data-action=connect]");
+		await m.flush();
+		m.click("button[data-action=open-wallet]");
+		await m.flush();
+		expect(m.text()).toContain("scan the QR or copy the link");
+		expect(m.q("img.qr").getAttribute("src")).toBe(PAIRING.qrDataUri);
+		m.unmount();
+	});
+
 	// The finding this closes: a raw provider message must never reach the
 	// user. explainError maps it to a plain-language title, and the raw text
 	// (when kept at all) goes behind a disclosure, never in the headline.

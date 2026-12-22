@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { App } from "@modelcontextprotocol/ext-apps";
 import { callJson } from "./rpc.js";
 import { explainError, type Explained } from "./errors.js";
@@ -23,6 +23,7 @@ export function PolicySection({
 	initial,
 	sessionKind,
 	openNonce,
+	writesDisabled = false,
 }: {
 	app: App;
 	initial: PolicyState;
@@ -32,6 +33,9 @@ export function PolicySection({
 	 *  section re-rendered the same `true` and the effect below never ran
 	 *  again. Every refusal bumps this, so every refusal re-opens. */
 	openNonce?: number;
+	/** A swap is currently being prepared or tracked. Reading the policy is
+	 *  still useful, but changing its signing boundary mid-operation is not. */
+	writesDisabled?: boolean;
 }) {
 	const [isOpen, setIsOpen] = useState((openNonce ?? 0) > 0);
 	useEffect(() => {
@@ -49,6 +53,7 @@ export function PolicySection({
 	// button would never do anything, with nothing to explain why. This state
 	// swaps the button row for an inline "are you sure" instead.
 	const [confirmingWipe, setConfirmingWipe] = useState(false);
+	const writeInFlight = useRef(false);
 
 	async function load() {
 		try {
@@ -63,6 +68,8 @@ export function PolicySection({
 	// is up the call has not returned, so say so — a frozen button reads as a
 	// bug. And never trust our own write: reload from get_policy afterwards.
 	async function write(label: string, name: string, args: Record<string, unknown>) {
+		if (writesDisabled || writeInFlight.current) return;
+		writeInFlight.current = true;
 		setPending(label);
 		setError(null);
 		try {
@@ -71,6 +78,7 @@ export function PolicySection({
 		} catch (e) {
 			setError(explainError(e, {}));
 		} finally {
+			writeInFlight.current = false;
 			setPending(null);
 		}
 	}
@@ -132,7 +140,7 @@ export function PolicySection({
 										<td>
 											<button
 												class="ghost"
-												disabled={pending !== null}
+												disabled={pending !== null || writesDisabled}
 												onClick={() =>
 													write(
 														`Removing ${row.rule}…`,
@@ -164,6 +172,7 @@ export function PolicySection({
 						>
 							<input
 								class="mono"
+								disabled={pending !== null || writesDisabled}
 								value={draft.rule}
 								onInput={(e) => setDraft({ ...draft, rule: e.currentTarget.value })}
 								placeholder="base.maxValue"
@@ -171,6 +180,7 @@ export function PolicySection({
 							/>
 							<input
 								class="mono"
+								disabled={pending !== null || writesDisabled}
 								value={draft.value}
 								onInput={(e) =>
 									setDraft({ ...draft, value: e.currentTarget.value })
@@ -178,7 +188,7 @@ export function PolicySection({
 								placeholder="0.05"
 								aria-label="Value"
 							/>
-							<button type="submit" disabled={pending !== null}>
+							<button type="submit" disabled={pending !== null || writesDisabled}>
 								{pending ?? "Set"}
 							</button>
 							{/* The caveat that has to be here and must not take
@@ -209,7 +219,7 @@ export function PolicySection({
 									<button
 										class="ghost danger"
 										data-action="wipe-confirm"
-										disabled={pending !== null}
+										disabled={pending !== null || writesDisabled}
 										onClick={() => {
 											setConfirmingWipe(false);
 											void write(
@@ -226,7 +236,7 @@ export function PolicySection({
 									<button
 										class="ghost"
 										data-action="wipe-keep"
-										disabled={pending !== null}
+										disabled={pending !== null || writesDisabled}
 										onClick={() => setConfirmingWipe(false)}
 									>
 										Keep
@@ -236,7 +246,7 @@ export function PolicySection({
 								<button
 									class="ghost danger"
 									data-action="wipe"
-									disabled={pending !== null}
+									disabled={pending !== null || writesDisabled}
 									onClick={() => setConfirmingWipe(true)}
 								>
 									Remove whole policy

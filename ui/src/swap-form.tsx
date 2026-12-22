@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { App } from "@modelcontextprotocol/ext-apps";
 import { callJson } from "./rpc.js";
 import { explainError, type Explained } from "./errors.js";
@@ -11,6 +11,7 @@ import {
 	formatUsd,
 	hasRoute,
 	nextTxPoll,
+	quoteMatchesTerms,
 	routeLabel,
 	type QuoteResult,
 } from "./quote.js";
@@ -56,6 +57,7 @@ export function SwapForm({
 	onConnect,
 	onPolicyRefusal,
 	onSettled,
+	onLockedChange,
 }: {
 	app: App;
 	chain: string;
@@ -74,13 +76,17 @@ export function SwapForm({
 	 *  down is stale from here on, and the shortfall guard below computes
 	 *  against it, so the shell is told to re-read it. */
 	onSettled?: () => void;
+	/** Keep shell-level controls from changing the session or chain while a
+	 *  transaction is being prepared or tracked. */
+	onLockedChange?: (locked: boolean) => void;
 }) {
 	// A snapshot that arrived with a quoteError (the model asked for a quote on
 	// a token that could not be resolved) starts the form already explaining
 	// it — computed here, in the initializer, rather than in an effect, so it
 	// is on screen at the very first render with nothing to await.
 	const [state, setState] = useState<State>(() => {
-		const seeded = initialState(terms, quote);
+		const quoteMismatch = quote !== null && !quoteMatchesTerms(quote, terms, chain);
+		const seeded = initialState(terms, quoteMismatch ? null : quote);
 		return quoteError
 			? transition(seeded, {
 					type: "QUOTE_FAILED",
@@ -90,7 +96,15 @@ export function SwapForm({
 						balance: balances?.[terms.from],
 					}),
 				})
-			: seeded;
+			: quoteMismatch
+				? transition(seeded, {
+						type: "QUOTE_FAILED",
+						explained: explainError(
+							new Error("Quote did not match the current terms."),
+							{}
+						),
+					})
+				: seeded;
 	});
 	// The last non-null quote this card held. `broadcast`, `confirmed`,
 	// `reverted` and `unknown` carry `amounts` but no `quote` — without this,
@@ -114,6 +128,10 @@ export function SwapForm({
 	const [quoting, setQuoting] = useState(false);
 
 	const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	// Terms can change again while get_quote is still in flight. A component-
+	// lifetime guard only protects unmounts; this sequence also prevents an
+	// older amount or chain from overwriting the newest quote.
+	const quoteNonce = useRef(0);
 
 	// The poll loop below (and any in-flight quote/simulate/swap call) can
 	// outlive this component — the shell swaps it out for the picker, or the
@@ -131,20 +149,34 @@ export function SwapForm({
 	// The initializer above already handles the very first render (including
 	// the quoteError case); this only reacts to the shell re-seeding terms or
 	// quote afterwards — a picker choice or a chain change.
-	const firstRun = useRef(true);
+	const previousSeed = useRef({ terms, quote });
 	useEffect(() => {
-		if (firstRun.current) {
-			firstRun.current = false;
-			return;
-		}
+		// Compare with the values used by the initializer, rather than counting
+		// effect runs. A host can deliver replacement props before the mount
+		// effect has run; treating that as "first run" would drop the update.
+		if (previousSeed.current.terms === terms && previousSeed.current.quote === quote) return;
+		previousSeed.current = { terms, quote };
 		dispatch({ type: "TERMS_CHANGED", terms });
-		if (quote) dispatch({ type: "QUOTE_ARRIVED", quote });
+		if (quote) {
+			quoteNonce.current += 1;
+			if (debounceRef.current) clearTimeout(debounceRef.current);
+			debounceRef.current = null;
+			setQuoting(false);
+			if (quoteMatchesTerms(quote, terms, chain)) dispatch({ type: "QUOTE_ARRIVED", quote });
+			else
+				dispatch({
+					type: "QUOTE_FAILED",
+					explained: explainError(
+						new Error("Quote did not match the current terms."),
+						{}
+					),
+				});
+		}
 		// A picked token or a changed chain nulls the shell's quote, and
 		// nothing else would ask for a new one: "You Receive" sat at — until
 		// the user retyped the amount. The debounce is the same one a
 		// keystroke uses, so a burst of re-seeds costs one call.
 		else if (terms.amount !== "") scheduleQuote(terms);
-		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [terms, quote]);
 
 	// Sync the slippage draft to the machine's terms whenever they change from
@@ -164,6 +196,10 @@ export function SwapForm({
 	const displayQuote = currentQuote ?? lastQuote.current;
 	const locked = isLocked(state);
 	const liveTerms = state.terms;
+	useLayoutEffect(() => {
+		onLockedChange?.(locked);
+		return () => onLockedChange?.(false);
+	}, [locked, onLockedChange]);
 
 	// A balances map that came back at all is complete: get_balance omits an
 	// ERC-20 the wallet holds none of, so a missing key is zero, not unknown.
@@ -185,22 +221,41 @@ export function SwapForm({
 
 	function scheduleQuote(nextTerms: Terms) {
 		if (debounceRef.current) clearTimeout(debounceRef.current);
+		debounceRef.current = null;
+		const nonce = ++quoteNonce.current;
+		const amount = Number(nextTerms.amount.replace(/[$,]/g, ""));
+		if (!Number.isFinite(amount) || amount <= 0) {
+			setQuoting(false);
+			return;
+		}
 		setQuoting(true);
 		debounceRef.current = setTimeout(() => {
-			void fetchQuote(nextTerms);
+			debounceRef.current = null;
+			void fetchQuote(nextTerms, chain, nonce);
 		}, DEBOUNCE_MS);
 	}
 
-	async function fetchQuote(nextTerms: Terms) {
+	async function fetchQuote(nextTerms: Terms, targetChain: string, nonce: number) {
 		try {
 			const result = await callJson<QuoteResult>(app, "get_quote", {
 				amount: nextTerms.amount,
 				from_token: nextTerms.from,
 				to_token: nextTerms.to,
-				chain,
+				chain: targetChain,
 				slippage: nextTerms.slippage,
 			});
-			if (!alive.current) return;
+			if (!alive.current || nonce !== quoteNonce.current) return;
+			if (!quoteMatchesTerms(result, nextTerms, targetChain)) {
+				setQuoting(false);
+				dispatch({
+					type: "QUOTE_FAILED",
+					explained: explainError(
+						new Error("Quote did not match the current terms."),
+						{}
+					),
+				});
+				return;
+			}
 			setQuoting(false);
 			dispatch({ type: "QUOTE_ARRIVED", quote: result });
 			// The seeded quote (the one the shell opened with) does not
@@ -214,7 +269,7 @@ export function SwapForm({
 				);
 			}
 		} catch (e) {
-			if (!alive.current) return;
+			if (!alive.current || nonce !== quoteNonce.current) return;
 			setQuoting(false);
 			dispatch({ type: "QUOTE_FAILED", explained: explain(e, nextTerms) });
 		}
@@ -372,8 +427,12 @@ export function SwapForm({
 	}
 
 	async function openExplorer(url: string) {
-		const r = await app.openLink({ url });
-		if (r.isError && alive.current) setExplorerLinkOk(false);
+		try {
+			const r = await app.openLink({ url });
+			if (r.isError && alive.current) setExplorerLinkOk(false);
+		} catch {
+			if (alive.current) setExplorerLinkOk(false);
+		}
 	}
 
 	/** Back to a fresh quote on the current terms — what a settled swap and a
@@ -464,6 +523,7 @@ export function SwapForm({
 						<button
 							class="token-btn"
 							data-action="pick-from"
+							disabled={locked}
 							onClick={() => onPickToken("from")}
 						>
 							{liveTerms.from} ▾
@@ -505,6 +565,7 @@ export function SwapForm({
 						<button
 							class="token-btn"
 							data-action="pick-to"
+							disabled={locked}
 							onClick={() => onPickToken("to")}
 						>
 							{liveTerms.to} ▾

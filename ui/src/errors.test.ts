@@ -41,6 +41,12 @@ describe("explainError", () => {
 		expect(x.action).toBe("requote");
 	});
 
+	it("turns a mismatched quote into an explicit re-quote warning", () => {
+		const x = explainError(new Error("Quote did not match the current terms."), {});
+		expect(x.title).toBe("The quote is out of date");
+		expect(x.action).toBe("requote");
+	});
+
 	it("names an unknown token from the code", () => {
 		const e = new ToolError(
 			"Token not found: XYZ",

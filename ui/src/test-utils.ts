@@ -1,4 +1,5 @@
 import { render, type ComponentChild } from "preact";
+import type { App } from "@modelcontextprotocol/ext-apps";
 
 /**
  * Mount a vnode into a detached container under happy-dom and hand back the
@@ -61,8 +62,9 @@ export function fakeApp(
 			calls.push({ name, args });
 			const a = answers[name];
 			if (a === undefined) throw new Error(`fakeApp: no answer for ${name}`);
-			const body =
-				typeof a === "function" ? (a as (x: Record<string, unknown>) => unknown)(args) : a;
+			const body = await (typeof a === "function"
+				? (a as (x: Record<string, unknown>) => unknown)(args)
+				: a);
 			if (body instanceof Error) {
 				return {
 					content: [
@@ -85,5 +87,5 @@ export function fakeApp(
 			return undefined;
 		},
 	};
-	return app as unknown as import("@modelcontextprotocol/ext-apps").App & { calls: typeof calls };
+	return app as unknown as App & { calls: typeof calls };
 }

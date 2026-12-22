@@ -191,11 +191,15 @@ export function Pairing({
 						class="ghost wide"
 						data-action="open-wallet"
 						onClick={async () => {
-							const r = await app.openLink({ url: pairing.uri });
-							// A refusal is a result, not an exception. If the host will
-							// not dispatch a wc: URI, retire the button — the QR and
-							// the copyable URI both still work.
-							if (r.isError && alive.current) setWalletLinkState("refused");
+							try {
+								const r = await app.openLink({ url: pairing.uri });
+								// A refusal can be a result or a rejected bridge call. In
+								// either case retire the button — the QR and copyable URI
+								// remain usable.
+								if (r.isError && alive.current) setWalletLinkState("refused");
+							} catch {
+								if (alive.current) setWalletLinkState("refused");
+							}
 						}}
 					>
 						Open in your wallet

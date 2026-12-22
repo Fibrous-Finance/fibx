@@ -38,6 +38,11 @@ export function TokenPicker({
 	const [query, setQuery] = useState("");
 	const [error, setError] = useState<string | null>(null);
 	const alive = useRef(true);
+	// The picker can stay mounted while the header changes chains. A component-
+	// lifetime guard is not enough then: the previous chain's request is still
+	// alive and may finish last. This sequence makes only the newest chain load
+	// authoritative.
+	const loadNonce = useRef(0);
 	useEffect(() => {
 		alive.current = true;
 		return () => {
@@ -46,19 +51,22 @@ export function TokenPicker({
 	}, []);
 
 	useEffect(() => {
-		if (cache.has(chain)) {
-			setAll(cache.get(chain)!);
+		const nonce = ++loadNonce.current;
+		const cached = cache.get(chain);
+		setError(null);
+		setAll(cached ?? null);
+		if (cached) {
 			return;
 		}
 		callJson<TokenList>(app, "list_tokens", { chain })
 			.then((r) => {
-				if (!alive.current) return;
+				if (!alive.current || nonce !== loadNonce.current) return;
 				const ordered = orderTokens(r.tokens, chain);
 				cache.set(chain, ordered);
 				setAll(ordered);
 			})
 			.catch((e) => {
-				if (!alive.current) return;
+				if (!alive.current || nonce !== loadNonce.current) return;
 				setError(explainError(e, {}).title);
 			});
 	}, [app, chain]);
