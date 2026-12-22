@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
 	loadPolicy: vi.fn(),
 	clearPolicy: vi.fn(),
 	savePolicy: vi.fn(),
-	prompt: vi.fn(),
+	confirm: vi.fn(),
 }));
 
 vi.mock("../../services/policy/store.js", () => ({
@@ -18,7 +18,7 @@ vi.mock("../../services/policy/store.js", () => ({
 	policyPath: () => "/tmp/does-not-exist/policy.json",
 }));
 
-vi.mock("inquirer", () => ({ default: { prompt: mocks.prompt } }));
+vi.mock("@inquirer/confirm", () => ({ default: mocks.confirm }));
 
 const { removeRule, clearWholePolicy } = await import("./index.js");
 
@@ -124,11 +124,11 @@ describe("clearWholePolicy", () => {
 	it("removes the policy when the prompt is confirmed", async () => {
 		process.stdout.isTTY = true;
 		process.stdin.isTTY = true;
-		mocks.prompt.mockResolvedValue({ confirmed: true });
+		mocks.confirm.mockResolvedValue(true);
 
 		await clearWholePolicy({});
 
-		expect(mocks.prompt).toHaveBeenCalled();
+		expect(mocks.confirm).toHaveBeenCalled();
 		expect(mocks.clearPolicy).toHaveBeenCalled();
 		expect(process.exitCode).toBeUndefined();
 	});
@@ -139,7 +139,7 @@ describe("clearWholePolicy", () => {
 	it("leaves the policy alone and exits 0 when the prompt is declined", async () => {
 		process.stdout.isTTY = true;
 		process.stdin.isTTY = true;
-		mocks.prompt.mockResolvedValue({ confirmed: false });
+		mocks.confirm.mockResolvedValue(false);
 
 		await clearWholePolicy({});
 
@@ -152,7 +152,7 @@ describe("clearWholePolicy", () => {
 	it("shows the rules it is about to remove before asking", async () => {
 		process.stdout.isTTY = true;
 		process.stdin.isTTY = true;
-		mocks.prompt.mockResolvedValue({ confirmed: false });
+		mocks.confirm.mockResolvedValue(false);
 		mocks.loadPolicy.mockReturnValue({ expiry: "2026-12-31", maxValue: { base: "0.05" } });
 		const logged: string[] = [];
 		vi.mocked(console.log).mockImplementation((...args: unknown[]) => {
@@ -172,7 +172,7 @@ describe("clearWholePolicy", () => {
 
 		await clearWholePolicy({ yes: true });
 
-		expect(mocks.prompt).not.toHaveBeenCalled();
+		expect(mocks.confirm).not.toHaveBeenCalled();
 		expect(mocks.clearPolicy).toHaveBeenCalled();
 		expect(process.exitCode).toBeUndefined();
 	});
@@ -183,7 +183,7 @@ describe("clearWholePolicy", () => {
 
 		await clearWholePolicy({ yes: true });
 
-		expect(mocks.prompt).not.toHaveBeenCalled();
+		expect(mocks.confirm).not.toHaveBeenCalled();
 		expect(mocks.clearPolicy).toHaveBeenCalled();
 		expect(process.exitCode).toBeUndefined();
 	});
@@ -200,7 +200,7 @@ describe("clearWholePolicy", () => {
 
 		await clearWholePolicy({});
 
-		expect(mocks.prompt).not.toHaveBeenCalled();
+		expect(mocks.confirm).not.toHaveBeenCalled();
 		expect(mocks.clearPolicy).not.toHaveBeenCalled();
 		expect(errors.join("\n")).toContain("--yes");
 		expect(process.exitCode).toBe(1);
@@ -219,7 +219,7 @@ describe("clearWholePolicy", () => {
 
 		await clearWholePolicy({});
 
-		expect(mocks.prompt).not.toHaveBeenCalled();
+		expect(mocks.confirm).not.toHaveBeenCalled();
 		expect(mocks.clearPolicy).not.toHaveBeenCalled();
 		expect(errors.join("\n")).toContain("--yes");
 		expect(process.exitCode).toBe(1);

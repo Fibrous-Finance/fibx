@@ -20,7 +20,7 @@ interface GlobalOptions {
 	simulate?: boolean;
 }
 
-type AaveAction = "status" | "supply" | "borrow" | "repay" | "withdraw" | "markets";
+type AaveWrite = "supply" | "borrow" | "repay" | "withdraw";
 
 export const aaveCommand = async (
 	action: string,
@@ -66,7 +66,7 @@ export const aaveCommand = async (
 			throw new FibxError(ErrorCode.NOT_AUTHENTICATED, `No active session. ${AUTH_HINT}`);
 		}
 
-		if (!isValidAction(action)) {
+		if (!isWrite(action)) {
 			throw new FibxError(
 				ErrorCode.VALIDATION_ERROR,
 				`Unknown action: ${action}. Available actions: status, markets, supply, borrow, repay, withdraw.`
@@ -157,8 +157,8 @@ export const aaveCommand = async (
 	}
 };
 
-function isValidAction(action: string): action is AaveAction {
-	return ["status", "markets", "supply", "borrow", "repay", "withdraw"].includes(action);
+function isWrite(action: string): action is AaveWrite {
+	return ["supply", "borrow", "repay", "withdraw"].includes(action);
 }
 
 function getExplorerLink(txHash: string): string | undefined {

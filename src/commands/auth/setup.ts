@@ -1,4 +1,5 @@
-import inquirer from "inquirer";
+import input from "@inquirer/input";
+import select, { Separator } from "@inquirer/select";
 import chalk from "chalk";
 import { formatError, type OutputOptions } from "../../lib/format.js";
 import { loadSession } from "../../services/auth/session.js";
@@ -20,19 +21,8 @@ export function routeChoice(choice: string): Route {
 	return "explain";
 }
 
-/**
- * The prompt's shape, exported so a test can pin it.
- *
- * `type` matters more than it looks: inquirer 13 renamed the legacy `list`
- * prompt to `select`, and an unregistered type does not fail — it renders a
- * prompt with no choices at all, accepts a keypress, and returns a value that
- * matches none of them. `auth setup` shipped that way, and no test caught it
- * because the only test covered `routeChoice`, which is pure and was never
- * wrong. Hence a test on this object.
- */
+/** Exported so a test can check that every choice routes somewhere real. */
 export const SIGNING_PROMPT = {
-	type: "select",
-	name: "choice",
 	message: "How should FibX sign?",
 	choices: [
 		{
@@ -50,7 +40,7 @@ export const SIGNING_PROMPT = {
 			value: "3",
 			description: "Fully unattended. Nothing bounds it until you set `fibx policy`.",
 		},
-		new inquirer.Separator(),
+		new Separator(),
 		{
 			name: "None of these — I want my own wallet AND unattended operation",
 			value: "?",
@@ -62,7 +52,7 @@ export const SIGNING_PROMPT = {
 			description: "Leave the current signing setup alone.",
 		},
 	],
-} as const;
+};
 
 const EXPLANATION = `
   You want to keep your own wallet AND have FibX act while you are away.
@@ -130,8 +120,7 @@ export async function authSetupCommand(opts: OutputOptions): Promise<void> {
 		// Loops so the explanation returns to the menu. Reading why a
 		// combination is unavailable is not a reason to lose the choice.
 		for (;;) {
-			const { choice } = await inquirer.prompt<{ choice: string }>([SIGNING_PROMPT]);
-			const route = routeChoice(choice);
+			const route = routeChoice(await select(SIGNING_PROMPT));
 
 			if (route === "explain") {
 				console.log(chalk.gray(EXPLANATION));
@@ -170,9 +159,7 @@ export async function authSetupCommand(opts: OutputOptions): Promise<void> {
 				return;
 			}
 
-			const { email } = await inquirer.prompt<{ email: string }>([
-				{ type: "input", name: "email", message: "Email for the one-time code:" },
-			]);
+			const email = await input({ message: "Email for the one-time code:" });
 			const { authLoginCommand } = await import("./login.js");
 			await authLoginCommand(email, opts);
 			return;

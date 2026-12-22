@@ -1,2 +1,17 @@
 allowBuilds:
     esbuild: true
+
+# Everything in the lockfile ships inside dist/index.js, on machines that hold
+# keys. A compromised release is usually caught within days, so nothing younger
+# than a week is resolved. For an urgent security fix, name the package under
+# minimumReleaseAgeExclude, with the advisory in a comment.
+minimumReleaseAge: 10080
+
+# Patched releases for exact pins upstream has not moved yet. Drop an entry once
+# `pnpm why` shows the package that pinned it has.
+overrides:
+    # GHSA-mc5p-3gj7-h877. @walletconnect/core pins 1.45.1 and uses only isEqual.
+    "es-toolkit@<1.53.1": ^1.53.1
+    # GHSA-37g9-w4hg-h9qr, in the relay socket and in viem's.
+    "ws@>=7 <7.5.14": ^7.5.14
+    "ws@>=8 <8.23.0": ^8.23.0

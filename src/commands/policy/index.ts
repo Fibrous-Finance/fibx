@@ -224,17 +224,13 @@ export async function clearWholePolicy(opts: { yes?: boolean }): Promise<void> {
 		}
 
 		// Imported here rather than at the top: `registerPolicyCommands` is on
-		// the CLI's static startup path, and inquirer is only ever needed on
+		// the CLI's static startup path, and the prompt is only ever needed on
 		// this one branch of this one subcommand.
-		const inquirer = (await import("inquirer")).default;
-		const { confirmed } = await inquirer.prompt<{ confirmed: boolean }>([
-			{
-				type: "confirm",
-				name: "confirmed",
-				message: "Remove the whole signing policy?",
-				default: false,
-			},
-		]);
+		const { default: confirm } = await import("@inquirer/confirm");
+		const confirmed = await confirm({
+			message: "Remove the whole signing policy?",
+			default: false,
+		});
 
 		if (!confirmed) {
 			console.log(warn("Nothing was removed."));

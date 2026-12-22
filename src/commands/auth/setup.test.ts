@@ -1,19 +1,15 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import type * as SelectModule from "@inquirer/select";
 
 const mocks = vi.hoisted(() => ({
-	prompt: vi.fn(),
+	select: vi.fn(),
 	authImportCommand: vi.fn(),
 	loadSession: vi.fn(),
 }));
 
-vi.mock("inquirer", () => ({
-	default: {
-		prompt: mocks.prompt,
-		// SIGNING_PROMPT builds one at module load, so the mock has to carry it.
-		Separator: class {
-			readonly separator = "\u2500\u2500";
-		},
-	},
+vi.mock("@inquirer/select", async (original) => ({
+	...(await original<typeof SelectModule>()),
+	default: mocks.select,
 }));
 vi.mock("./import.js", () => ({ authImportCommand: mocks.authImportCommand }));
 // Never let the intro line read the developer's real session file.
@@ -73,7 +69,7 @@ describe("the imported-key hint", () => {
 		process.stdout.isTTY = true;
 		process.stdin.isTTY = true;
 		process.exitCode = undefined;
-		mocks.prompt.mockResolvedValue({ choice: "3" });
+		mocks.select.mockResolvedValue("3");
 	});
 
 	afterEach(() => {
@@ -144,7 +140,7 @@ describe("the terminal guard", () => {
 
 		await authSetupCommand({ json: false });
 
-		expect(mocks.prompt).not.toHaveBeenCalled();
+		expect(mocks.select).not.toHaveBeenCalled();
 		expect(errors.join("\n")).toContain("fibx auth connect");
 		expect(errors.join("\n")).toContain("fibx auth import");
 		expect(process.exitCode).toBe(1);
@@ -157,29 +153,12 @@ describe("the terminal guard", () => {
 
 		await authSetupCommand({ json: false });
 
-		expect(mocks.prompt).not.toHaveBeenCalled();
+		expect(mocks.select).not.toHaveBeenCalled();
 		expect(process.exitCode).toBe(1);
 	});
 });
 
-/**
- * `auth setup` shipped with `type: "list"`, which inquirer 13 no longer
- * registers — it renamed that prompt to `select`. An unregistered type does not
- * throw: it renders a prompt with no choices, accepts a keypress, and returns a
- * value matching none of them, so the command silently fell through to the
- * explanation whatever the user pressed. Every test passed, because the only
- * one that existed covered `routeChoice`, which is pure and was never wrong.
- */
 describe("the prompt's shape", () => {
-	it("uses a prompt type inquirer actually registers", async () => {
-		const actual = (await vi.importActual("inquirer")) as {
-			default: { prompt: { prompts: Record<string, unknown> } };
-		};
-		const registered = Object.keys(actual.default.prompt.prompts);
-
-		expect(registered).toContain(SIGNING_PROMPT.type);
-	});
-
 	it("offers every route the router knows, and no dead ones", () => {
 		// Separators carry no value; everything else must route somewhere real.
 		const values = SIGNING_PROMPT.choices
