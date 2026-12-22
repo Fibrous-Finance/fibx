@@ -9,23 +9,16 @@ import { saveSession } from "../../services/auth/session.js";
 import { releaseWalletConnectSession } from "../../services/auth/release.js";
 import { privateKeyToAccount } from "viem/accounts";
 import { type Hex } from "viem";
-import inquirer from "inquirer";
+import password from "@inquirer/password";
 
 export async function authImportCommand(opts: OutputOptions): Promise<void> {
 	try {
-		const { privateKey } = await inquirer.prompt([
-			{
-				type: "password",
-				name: "privateKey",
-				message: "Enter your private key (0x...):",
-				validate: (input: string) => {
-					if (!/^0x[a-fA-F0-9]{64}$/.test(input)) {
-						return "Invalid private key format. Must start with 0x and be 66 chars long.";
-					}
-					return true;
-				},
-			},
-		]);
+		const privateKey = await password({
+			message: "Enter your private key (0x...):",
+			validate: (input) =>
+				/^0x[a-fA-F0-9]{64}$/.test(input) ||
+				"Invalid private key format. Must start with 0x and be 66 chars long.",
+		});
 
 		const spinner = createSpinner("Importing key...").start();
 

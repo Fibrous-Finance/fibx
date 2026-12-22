@@ -4,7 +4,7 @@ import prettierConfig from "eslint-config-prettier";
 import globals from "globals";
 
 export default tseslint.config(
-	{ ignores: ["dist/", "node_modules/"] },
+	{ ignores: ["dist/", "ui/dist/", "node_modules/"] },
 	eslint.configs.recommended,
 	...tseslint.configs.recommended,
 	prettierConfig,
@@ -15,20 +15,41 @@ export default tseslint.config(
 			globals: {
 				...globals.node,
 			},
+		},
+		rules: {
+			"@typescript-eslint/no-unused-vars": [
+				"error",
+				{ argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
+			],
+			"@typescript-eslint/no-explicit-any": "error",
+			"@typescript-eslint/consistent-type-imports": "error",
+		},
+	},
+	{
+		// A dropped promise here is a transaction nobody waited for, or an error
+		// nobody sees. These rules read types, so they cover the shipped source.
+		files: ["src/**/*.ts", "ui/src/**/*.{ts,tsx}"],
+		ignores: ["**/*.test.{ts,tsx}"],
+		languageOptions: {
 			parserOptions: {
-				projectService: {
-					allowDefaultProject: ["eslint.config.ts"],
-				},
+				projectService: true,
 				tsconfigRootDir: import.meta.dirname,
 			},
 		},
 		rules: {
-			"@typescript-eslint/no-unused-vars": [
-				"warn",
-				{ argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
+			"@typescript-eslint/no-floating-promises": "error",
+			"@typescript-eslint/no-misused-promises": [
+				"error",
+				{ checksVoidReturn: { attributes: false } },
 			],
-			"@typescript-eslint/no-explicit-any": "warn",
-			"@typescript-eslint/consistent-type-imports": "error",
+			"@typescript-eslint/switch-exhaustiveness-check": [
+				"error",
+				{ considerDefaultExhaustiveForUnions: true },
+			],
 		},
+	},
+	{
+		files: ["ui/**/*.{ts,tsx}"],
+		languageOptions: { globals: { ...globals.browser } },
 	}
 );

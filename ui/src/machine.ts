@@ -64,7 +64,9 @@ export function initialState(terms: Terms, quote: QuoteResult | null = null): St
  * no safe retry for a transaction that may already be in flight, and a
  * re-quote or a second simulate would silently re-arm Swap.
  */
-export function isLocked(s: State): boolean {
+export function isLocked(
+	s: State
+): s is Extract<State, { kind: "simulating" | "swapping" | "broadcast" | "unknown" }> {
 	return (
 		s.kind === "simulating" ||
 		s.kind === "swapping" ||

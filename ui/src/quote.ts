@@ -214,9 +214,7 @@ export function quoteMatchesTerms(result: QuoteResult, terms: Terms, chain: stri
 }
 
 export type TxPollDecision =
-	| { action: "poll"; attempt: number }
-	| { action: "stop" }
-	| { action: "expired" };
+	{ action: "poll"; attempt: number } | { action: "stop" } | { action: "expired" };
 
 /**
  * `get_tx_status` calls viem's `getTransactionReceipt`, which throws until the

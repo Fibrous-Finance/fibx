@@ -1,5 +1,6 @@
 import { defineConfig, type Options } from "tsup";
 import { readFileSync } from "node:fs";
+import { zodEnglishOnlyEsbuild } from "./build/zod-locales.js";
 
 const pkg = JSON.parse(readFileSync("./package.json", "utf-8")) as { version: string };
 
@@ -19,6 +20,9 @@ export default defineConfig({
 	splitting: false,
 	sourcemap: true,
 	clean: true,
+	// Read by scripts/check-bundle.mjs: what is in the bundle, by package.
+	metafile: true,
+	esbuildPlugins: [zodEnglishOnlyEsbuild],
 
 	// Bundle ALL dependencies into the output file.
 	// This way the published package has zero production deps,
