@@ -127,16 +127,20 @@ describe("writePrivateFile when it cannot finish", () => {
 				console.log(error.code);
 			}
 		`;
-			const node = [process.execPath, "--import", "tsx", "--input-type=module", "-e", script];
 
 			const { stdout, stderr } = spawnSync(
 				"sh",
-				["-c", 'ulimit -f 8 && exec "$@"', "sh", ...node],
+				["-c", 'ulimit -f 8 && exec "$NODE" --import tsx --input-type=module -'],
 				{
 					cwd: new URL("../..", import.meta.url),
 					// tsx keeps a cache in the temporary directory, and must not fill the
 					// real one with halves of files.
-					env: { ...process.env, TMPDIR: join(directory, "tmp") },
+					env: {
+						...process.env,
+						NODE: process.execPath,
+						TMPDIR: join(directory, "tmp"),
+					},
+					input: script,
 					encoding: "utf-8",
 				}
 			);
