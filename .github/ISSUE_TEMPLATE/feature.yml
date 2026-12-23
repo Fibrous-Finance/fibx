@@ -1,0 +1,21 @@
+name: Feature request
+description: Something FibX should do.
+labels: [enhancement]
+body:
+    - type: textarea
+      id: problem
+      attributes:
+          label: What are you trying to do?
+          description: The problem, before the solution. Say whether you use the CLI, the MCP server or both.
+      validations:
+          required: true
+    - type: textarea
+      id: proposal
+      attributes:
+          label: What would you like FibX to do?
+      validations:
+          required: true
+    - type: textarea
+      id: alternatives
+      attributes:
+          label: What do you do today?

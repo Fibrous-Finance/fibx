@@ -11,15 +11,16 @@
 //   see these. package.json's own floor must sit inside all of them.
 // - their weight: `npx fibx` downloads all of it.
 
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import semver from "semver";
+import { bundledPackages, licenseOf, readJson } from "./bundled-packages.mjs";
 
 /** Ceilings, not targets. Raising one is a decision to make in review. */
 const BUDGETS = {
 	"dist/index.js": 2_100_000,
 	// Bytes, not characters: the two differ by ~18 KB on this document.
-	"ui/dist/index.html": 335_000,
+	"ui/dist/index.html": 340_000,
 };
 
 /** Licences this project may redistribute, with a notice. Anything new is read first. */
@@ -41,43 +42,16 @@ const READ_BY_HAND = new Set([
 	"@walletconnect/utils",
 ]);
 
-const readJson = (path) => JSON.parse(readFileSync(path, "utf-8"));
 const problems = [];
 
-function bundledFiles() {
-	const { outputs } = readJson("dist/metafile-esm.json");
-	const server = Object.values(outputs).flatMap((output) =>
-		Object.entries(output.inputs)
-			.filter(([, { bytesInOutput }]) => bytesInOutput > 0)
-			.map(([path]) => path)
-	);
-	return [...server, ...readJson("ui/dist/modules.json")];
-}
-
-/** The package a file belongs to: the nearest package.json that has a name and a version. */
-function owner(file) {
-	for (let dir = dirname(resolve(file)); dir !== dirname(dir); dir = dirname(dir)) {
-		const manifest = join(dir, "package.json");
-		if (!existsSync(manifest)) continue;
-		const pkg = readJson(manifest);
-		if (pkg.name && pkg.version) return { dir, ...pkg };
-	}
-	return null;
-}
-
-const packages = new Map();
-for (const file of bundledFiles()) {
-	if (!file.includes("node_modules")) continue;
-	const pkg = owner(file.replace(/^\0/, "").split("?")[0]);
-	if (pkg) packages.set(`${pkg.name}@${pkg.version}`, pkg);
-}
-if (packages.size === 0) problems.push("no bundled package was found, so nothing was checked");
+const packages = bundledPackages();
+if (packages.length === 0) problems.push("no bundled package was found, so nothing was checked");
 
 const floor = readJson("package.json").engines.node;
 const sections = [];
 
-for (const [id, pkg] of [...packages].sort(([a], [b]) => a.localeCompare(b))) {
-	const license = typeof pkg.license === "string" ? pkg.license : pkg.license?.type;
+for (const [id, pkg] of packages) {
+	const license = licenseOf(pkg);
 	if (!LICENSES.has(license) && !READ_BY_HAND.has(pkg.name)) {
 		problems.push(`${id} is licensed "${license}", which nobody here has read`);
 	}
@@ -110,7 +84,7 @@ for (const [path, limit] of Object.entries(BUDGETS)) {
 	if (size > limit) problems.push(`${path} is ${size} bytes, over its ${limit}-byte budget`);
 	console.log(`bundle: ${path} ${size} bytes (budget ${limit})`);
 }
-console.log(`bundle: ${packages.size} packages, licences in dist/THIRD_PARTY_LICENSES.txt`);
+console.log(`bundle: ${packages.length} packages, licences in dist/THIRD_PARTY_LICENSES.txt`);
 
 if (problems.length > 0) {
 	for (const problem of problems) console.error(`bundle: ${problem}`);

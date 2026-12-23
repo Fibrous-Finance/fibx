@@ -1,0 +1,150 @@
+name: Release
+
+# Publishes a pushed v* tag to npm and creates its GitHub release. There is no
+# npm token anywhere: npm trusts this repository, this file name and the
+# `release` environment, through a short-lived OIDC identity.
+#
+# Nothing publishes until the maintainer has set up both of these (commands in
+# CONTRIBUTING.md, "One-time setup"):
+#
+# - GitHub, Settings > Environments > `release`: a required reviewer, and
+#   deployments limited to v* tags. GitHub creates a missing environment without
+#   any protection, so the first step below refuses to go on without a reviewer.
+# - npmjs.com, fibx > Settings > Trusted publishing: GitHub Actions,
+#   Fibrous-Finance/fibx, workflow `release.yml`, environment `release`,
+#   allowed action `npm publish`. Without it npm rejects the publish.
+#
+# The MCP registry is published by hand afterwards. Its GitHub OIDC login only
+# grants io.github.* names, and finance.fibrous/fibx is proven by a DNS key that
+# stays on the maintainer's machine.
+
+on:
+    push:
+        tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+    group: release-${{ github.ref }}
+    cancel-in-progress: false
+
+jobs:
+    checks:
+        name: check and pack
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        permissions:
+            contents: read
+            actions: read # reads the environment's protection rules
+        steps:
+            - name: The release environment needs a reviewer
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  rules=$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq '.protection_rules[].type') || rules=""
+                  if ! grep -qx required_reviewers <<< "$rules"; then
+                      echo "::error::The 'release' environment is missing or has no required reviewer. See CONTRIBUTING.md, One-time setup."
+                      exit 1
+                  fi
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+            # No cache: another workflow's run could have written it.
+            - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+              with:
+                  node-version: "lts/*"
+                  package-manager-cache: false
+            - run: node scripts/check-release.mjs
+            - run: pnpm install --frozen-lockfile
+            - run: pnpm typecheck
+            - run: pnpm lint
+            - run: pnpm format:check
+            - run: pnpm test
+            - run: pnpm build
+            - run: node scripts/smoke.mjs
+            - name: Pack the package, its SBOM and the release notes
+              run: |
+                  mkdir release
+                  npm pack --pack-destination release
+                  node scripts/sbom.mjs > "release/fibx-${GITHUB_REF_NAME#v}.cdx.json"
+                  node scripts/check-release.mjs --notes > release/notes.md
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: release
+                  path: release/
+                  if-no-files-found: error
+
+    # Holds the identity npm trusts, so it runs no code from this repository or
+    # its dependencies: it publishes the tarball the job above packed.
+    npm:
+        name: publish to npm
+        needs: checks
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        environment:
+            name: release
+            url: https://www.npmjs.com/package/fibx
+        permissions:
+            id-token: write
+        steps:
+            # Trusted publishing needs npm 11.5.1 or later, which this Node brings.
+            - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+              with:
+                  node-version: "lts/*"
+                  package-manager-cache: false
+            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  name: release
+                  path: release
+            # npm can take the package and this job still fail, and npm refuses the
+            # same version twice. So a re-run goes on when npm has this very tarball.
+            #
+            # Provenance is npm's default here. The flag makes a publish that
+            # cannot produce it fail.
+            - name: Publish, unless npm already has this tarball
+              run: |
+                  version="${GITHUB_REF_NAME#v}"
+                  tarball="./release/fibx-$version.tgz"
+                  status=$(curl -sS --retry 3 -o published.json -w '%{http_code}' "https://registry.npmjs.org/fibx/$version")
+                  case "$status" in
+                      404)
+                          npm publish "$tarball" --access public --provenance
+                          ;;
+                      200)
+                          ours="sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)"
+                          theirs=$(jq -r .dist.integrity published.json)
+                          if [ "$ours" != "$theirs" ]; then
+                              echo "::error::npm has a different fibx $version ($theirs) than this run packed ($ours)."
+                              exit 1
+                          fi
+                          echo "npm already has this tarball as fibx $version."
+                          ;;
+                      *)
+                          echo "::error::npm answered $status when asked for fibx $version."
+                          exit 1
+                          ;;
+                  esac
+
+    # Its own job so that a failure here does not go through npm again.
+    github:
+        name: create the GitHub release
+        needs: npm
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  name: release
+                  path: release
+            - env:
+                  GH_TOKEN: ${{ github.token }}
+                  GH_REPO: ${{ github.repository }}
+              run: |
+                  version="${GITHUB_REF_NAME#v}"
+                  gh release create "$GITHUB_REF_NAME" --verify-tag \
+                      --title "FibX $version" \
+                      --notes-file release/notes.md \
+                      "release/fibx-$version.cdx.json"
