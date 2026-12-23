@@ -1,9 +1,16 @@
-import { readFileSync, writeFileSync, unlinkSync, mkdirSync, chmodSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
 import { paths } from "../../lib/config.js";
 import { ErrorCode, FibxError } from "../../lib/errors.js";
-import { encryptPrivateKey, decryptPrivateKey } from "./crypto.js";
+import {
+	errnoOf,
+	readPrivateFile,
+	removePrivateFile,
+	withFileLock,
+	writePrivateFile,
+} from "../../lib/files.js";
+import { walletConnectStore } from "../walletconnect/storage.js";
+import { decryptPrivateKey, encryptPrivateKey, isOutdatedCiphertext } from "./crypto.js";
 
 const sessionSchema = z.object({
 	userId: z.string().optional(),
@@ -31,80 +38,128 @@ export type Session = z.infer<typeof sessionSchema>;
  * TTY by design, so an agent following that advice is guaranteed to fail, and
  * needs a command it can actually relay.
  */
-export const AUTH_HINT =
+const AUTH_HINT =
 	"Run `fibx auth setup` to choose a signing path, or `fibx auth connect` / `fibx auth login <email>` / `fibx auth import` directly.";
 
-function getSessionPath(): string {
+/** Locked while the session is replaced, and while its key is encrypted again. */
+export function sessionPath(): string {
 	return join(paths.config, "session.json");
 }
 
 /**
- * Written 0600: session.json holds the encrypted private key and a live Privy
- * JWT — anything that can read it can act as the wallet.
- *
- * The chmod is not redundant with the mode. POSIX open() applies `mode` only
- * when it creates the file, so a session.json written by an earlier version
- * (which passed no mode at all, leaving it -rw-r--r--) would keep those
- * permissions through every later save.
+ * Private to its owner and replaced in one step: session.json can hold the only
+ * copy of an imported key, and a live Privy JWT that acts as the wallet.
  */
 function writeSessionFile(session: Session): void {
-	const filePath = getSessionPath();
-	mkdirSync(dirname(filePath), { recursive: true });
-	writeFileSync(filePath, JSON.stringify(session, null, 2), {
-		encoding: "utf-8",
-		mode: 0o600,
-	});
-	chmodSync(filePath, 0o600);
+	writePrivateFile(sessionPath(), JSON.stringify(session, null, 2));
+}
+
+function readSessionFile(): Session | null {
+	const path = sessionPath();
+	try {
+		return sessionSchema.parse(JSON.parse(readPrivateFile(path)));
+	} catch (error) {
+		if (errnoOf(error) === "ENOENT") return null;
+		throw unreadableSession(path, error);
+	}
 }
 
 /**
- * Auto-migrates legacy plaintext privateKey to encrypted form.
- * After migration, the plaintext field is removed from session.json.
+ * The session with its key encrypted the way a new one is, for a file that an
+ * older version wrote. The file follows in the background, and only if it still
+ * holds what was read: stretching a passphrase takes a third of a second, and a
+ * key imported beside this process, or a logout, would be undone.
  */
-function migrateIfNeeded(session: Session): Session {
-	if (session.type === "private-key" && session.privateKey && !session.encryptedPrivateKey) {
-		try {
-			const encrypted = encryptPrivateKey(session.privateKey);
-			const migrated: Session = {
-				...session,
-				encryptedPrivateKey: encrypted,
-			};
-			// Remove plaintext key
-			delete migrated.privateKey;
-
-			// Persist the migration
-			writeSessionFile(migrated);
-
-			return migrated;
-		} catch {
-			// If encryption fails, return the original session
-			return session;
-		}
-	}
-	return session;
-}
-
-export function loadSession(): Session | null {
+function reencrypted(session: Session, privateKey: string): Session {
+	let next: Session;
 	try {
-		const raw = readFileSync(getSessionPath(), "utf-8");
-		const result = sessionSchema.safeParse(JSON.parse(raw));
-		if (!result.success) return null;
-
-		return migrateIfNeeded(result.data);
+		next = { ...session, encryptedPrivateKey: encryptPrivateKey(privateKey) };
 	} catch {
-		return null;
+		// Nowhere to keep the key to it, such as a read-only disk.
+		return session;
+	}
+	delete next.privateKey;
+
+	void withFileLock(sessionPath(), () => {
+		const now = readSessionFile();
+		const unchanged =
+			now?.encryptedPrivateKey === session.encryptedPrivateKey &&
+			now?.privateKey === session.privateKey;
+		if (unchanged) writeSessionFile(next);
+	}).catch(() => {
+		// Readable as it is; the next run tries again.
+	});
+	return next;
+}
+
+/**
+ * The session on this machine, or null when there is none.
+ *
+ * A file that is there but cannot be read is an error, not an absence: "not
+ * authenticated" would send someone to log in again, over the file that may
+ * hold their only copy of an imported key.
+ */
+export function loadSession(): Session | null {
+	const session = readSessionFile();
+	if (!session?.privateKey || session.encryptedPrivateKey) return session;
+	return reencrypted(session, session.privateKey);
+}
+
+function unreadableSession(path: string, cause: unknown): FibxError {
+	return new FibxError(
+		ErrorCode.WALLET_ERROR,
+		`The session file at ${path} cannot be read. If it held an imported key, keep a copy of it, ` +
+			"then sign in again to replace it.",
+		{ path },
+		{ cause }
+	);
+}
+
+/**
+ * What goes for good with a session, in words, or null when signing in again
+ * brings all of it back.
+ */
+export function lossOf({
+	type,
+	walletAddress,
+}: Pick<Session, "type" | "walletAddress">): string | null {
+	return type === "private-key"
+		? `the private key of ${walletAddress}, which was imported on this machine`
+		: null;
+}
+
+/** The same for the session on this machine. */
+export function lostWithSession(): string | null {
+	try {
+		const session = loadSession();
+		return session && lossOf(session);
+	} catch {
+		return "a session file that FibX cannot read and that may hold an imported private key";
 	}
 }
 
-export function requireSession(): Session {
-	const session = loadSession();
-	if (!session) {
-		throw new FibxError(ErrorCode.NOT_AUTHENTICATED, `Not authenticated. ${AUTH_HINT}`);
-	}
+/** True for a file that cannot be read, too: it might hold one. */
+export function holdsImportedKey(): boolean {
+	return lostWithSession() !== null;
+}
 
-	if (session.userJwt && isSessionExpired(session.userJwt)) {
-		clearSession();
-		throw new FibxError(ErrorCode.SESSION_EXPIRED, `Session expired. ${AUTH_HINT}`);
+/** The session, for reading: an expired one still has an address to look up. */
+export function readableSession(): Session {
+	const session = loadSession();
+	if (session) return session;
+	throw new FibxError(ErrorCode.NOT_AUTHENTICATED, `Not authenticated. ${AUTH_HINT}`);
+}
+
+/** The session, for signing. */
+export function requireSession(): Session {
+	const session = readableSession();
+	if (isSessionExpired(session)) {
+		throw new FibxError(
+			ErrorCode.SESSION_EXPIRED,
+			session.type === "walletconnect"
+				? "The wallet is no longer connected. Run `fibx auth connect` to pair it again."
+				: "Session expired. Run `fibx auth login <email>` to sign in again."
+		);
 	}
 
 	return session;
@@ -119,26 +174,32 @@ export function requireSession(): Session {
  * a user whose key file was damaged was told to log in by email.
  */
 export function getPrivateKey(session: Session): string | null {
-	if (session.encryptedPrivateKey) {
-		return decryptPrivateKey(session.encryptedPrivateKey);
-	}
-	return session.privateKey ?? null;
+	const { encryptedPrivateKey } = session;
+	if (!encryptedPrivateKey) return session.privateKey ?? null;
+
+	const key = decryptPrivateKey(encryptedPrivateKey);
+	if (isOutdatedCiphertext(encryptedPrivateKey)) reencrypted(session, key);
+	return key;
 }
 
-// Decode JWT payload (no signature verification — client-side expiry check only).
-function isSessionExpired(token: string): boolean {
+const jwtPayload = z.object({ exp: z.number().optional() });
+
+/** Ahead of the real expiry, so a token does not lapse between the check and its use. */
+const EXPIRY_BUFFER_SECONDS = 300;
+
+/**
+ * Whether it takes signing in again to use the wallet: a Privy session's token has
+ * run out, or a WalletConnect pairing is over. The token is read, not verified: the
+ * server checks its signature, this only spares the user a round trip to be told no.
+ */
+export function isSessionExpired({ type, userJwt, wcTopic }: Session): boolean {
+	if (type === "walletconnect") return !walletConnectStore().hasSession(wcTopic);
+
+	const payload = userJwt?.split(".")[1];
+	if (!payload) return false;
 	try {
-		const parts = token.split(".");
-		if (parts.length !== 3 || !parts[1]) return false;
-
-		const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString()) as {
-			exp?: number;
-		};
-		if (!payload.exp) return false;
-
-		// Buffer before actual expiry to avoid mid-request failures
-		const SESSION_EXPIRY_BUFFER_SECONDS = 300;
-		return Date.now() >= (payload.exp - SESSION_EXPIRY_BUFFER_SECONDS) * 1000;
+		const { exp } = jwtPayload.parse(JSON.parse(Buffer.from(payload, "base64url").toString()));
+		return exp !== undefined && Date.now() >= (exp - EXPIRY_BUFFER_SECONDS) * 1000;
 	} catch {
 		return false;
 	}
@@ -159,9 +220,5 @@ export function saveSession(session: Session): void {
 }
 
 export function clearSession(): void {
-	try {
-		unlinkSync(getSessionPath());
-	} catch {
-		// noop
-	}
+	removePrivateFile(sessionPath());
 }

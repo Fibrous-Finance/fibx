@@ -1,6 +1,7 @@
 import type { SessionTypes } from "@walletconnect/types";
 import { getSdkError } from "@walletconnect/utils";
-import { getSignClient, walletConnectStore } from "./client.js";
+import { assertSaved, getSignClient, GOODBYE_MS, withTimeout } from "./client.js";
+import { withReason } from "./errors.js";
 import { buildOptionalNamespaces, firstAccountAddress } from "./namespaces.js";
 import { ErrorCode, FibxError } from "../../lib/errors.js";
 
@@ -28,9 +29,7 @@ export async function createPairing(): Promise<{
 	} catch (error) {
 		throw new FibxError(
 			ErrorCode.WALLET_ERROR,
-			`Could not open a WalletConnect pairing: ${
-				error instanceof Error ? error.message : String(error)
-			}`
+			withReason("Could not open a WalletConnect pairing", error)
 		);
 	}
 
@@ -52,100 +51,68 @@ export async function createPairing(): Promise<{
 				// message is the most useful thing to show.
 				throw new FibxError(
 					ErrorCode.WALLET_ERROR,
-					`Wallet did not approve the connection: ${
-						error instanceof Error ? error.message : String(error)
-					}`
+					withReason("Wallet did not approve the connection", error)
 				);
 			}
 
+			const { topic } = session;
 			const address = firstAccountAddress(session.namespaces);
-			if (!address) {
-				throw new FibxError(
-					ErrorCode.WALLET_ERROR,
-					"Wallet approved the connection but shared no account."
-				);
+			let problem = "Wallet approved the connection but shared no account.";
+			if (address) {
+				try {
+					await assertSaved();
+					return { topic, address };
+				} catch (error) {
+					problem = withReason("The connection could not be saved", error);
+				}
 			}
-
-			return { topic: session.topic, address };
+			// Nothing will ever sign with it, so the wallet should not list it.
+			await endWalletConnectSession(topic);
+			throw new FibxError(ErrorCode.WALLET_ERROR, problem);
 		},
 	};
 }
 
 /**
- * Ends the wallet's side of the pairing and removes the key material.
+ * Tells the wallet that a session is over, and has the SDK drop the keys to it.
  *
- * Deleting session.json alone is not a logout: the wallet would keep listing
- * FibX as an active connection, and the symmetric keys authorising it would
- * stay in the config directory indefinitely.
- *
- * Best-effort on purpose. The user asked to leave, so an unreachable relay or a
- * session the wallet has already dropped must not keep them logged in — and the
- * local key material is removed either way, which is the half that matters if
- * only one can be done.
+ * Best-effort on purpose. The user has already moved on, so an unreachable relay
+ * or a session the wallet dropped first must not hold them up.
  */
-/** How long a logout waits for the wallet's side to be told before giving up. */
-const DISCONNECT_TIMEOUT_MS = 3_000;
+export async function endWalletConnectSession(topic: string): Promise<void> {
+	const disconnect = async () => {
+		const signClient = await getSignClient();
+		await signClient.disconnect({ topic, reason: getSdkError("USER_DISCONNECTED") });
+	};
+	try {
+		// A rejection would be caught below, but a stall is not a rejection:
+		// disconnect() reaches Relayer.connect(), which retries five times with
+		// 15s timeouts plus backoff. A reachable-but-blackholed relay would hold
+		// the terminal for minutes after the user asked to leave.
+		await withTimeout(disconnect(), GOODBYE_MS);
+	} catch {
+		// Already gone, unreachable, or too slow.
+	}
+}
 
 /**
- * Rejects if `work` has not settled within `ms`.
- *
- * The timer is unref'd so a pending one can never be the handle that keeps the
- * CLI alive — this module already had to learn that lesson once, with the relay
- * heartbeat.
+ * The session FibX signs through. The SDK reads its store once per process, and
+ * opening a second client does not change that, so a running MCP server never
+ * sees what `fibx auth connect` paired beside it. The error has to say so, or it
+ * sends people round in circles.
  */
-function withTimeout(work: Promise<unknown>, ms: number): Promise<void> {
-	return new Promise((resolve, reject) => {
-		const timer = setTimeout(() => reject(new Error("timed out")), ms);
-		timer.unref?.();
-
-		work.then(
-			() => {
-				clearTimeout(timer);
-				resolve();
-			},
-			(error: unknown) => {
-				clearTimeout(timer);
-				reject(error instanceof Error ? error : new Error(String(error)));
-			}
-		);
-	});
-}
-
-export async function endWalletConnectSession(topic?: string): Promise<void> {
-	if (topic) {
-		try {
-			const signClient = await getSignClient();
-			// A rejection would be caught below, but a stall is not a rejection:
-			// disconnect() reaches Relayer.connect(), which retries five times
-			// with 15s timeouts plus backoff. A reachable-but-blackholed relay
-			// would hold the terminal for minutes after the user asked to leave.
-			await withTimeout(
-				signClient.disconnect({ topic, reason: getSdkError("USER_DISCONNECTED") }),
-				DISCONNECT_TIMEOUT_MS
-			);
-		} catch {
-			// Already gone, unreachable, or too slow. None of them blocks a logout.
-		}
-	}
-
-	// After the disconnect, so SignClient's own write to the store cannot
-	// recreate what this removes.
-	try {
-		walletConnectStore().destroy();
-	} catch {
-		// A store we cannot delete is worth reporting no more loudly than this:
-		// the session is going regardless.
-	}
-}
-
 export async function getActiveSession(topic: string): Promise<SessionTypes.Struct> {
 	const signClient = await getSignClient();
 	try {
-		return signClient.session.get(topic);
+		const session = signClient.session.get(topic);
+		// The SDK clears out what has expired, but not while it is offline.
+		if (session.expiry * 1000 > Date.now()) return session;
 	} catch {
-		throw new FibxError(
-			ErrorCode.SESSION_EXPIRED,
-			"WalletConnect session is no longer active. Run `fibx auth connect` to pair again."
-		);
+		// Not one the SDK knows.
 	}
+	throw new FibxError(
+		ErrorCode.SESSION_EXPIRED,
+		"The WalletConnect session is no longer active. Pair again with `fibx auth connect`, and restart " +
+			"the MCP server if one was running. An agent can pair without a restart, with connect_wallet."
+	);
 }

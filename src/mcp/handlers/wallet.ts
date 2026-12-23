@@ -1,175 +1,119 @@
 import type { Address } from "viem";
-import { AUTH_HINT, loadSession, requireSession } from "../../services/auth/session.js";
-import { getChainConfig } from "../../services/chain/constants.js";
-import { getPublicClient, getWalletClient } from "../../services/chain/client.js";
-import { getTokens, resolveToken } from "../../services/fibrous/tokens.js";
-import { getBalances } from "../../services/fibrous/balances.js";
-import { ERC20_ABI } from "../../services/chain/erc20.js";
-import { formatAmount, parseAmount } from "../../lib/parseAmount.js";
-import { validateAmount, validateAddress } from "../../lib/validation.js";
-import { jsonResult } from "./utils.js";
+import { getHistory } from "../../services/activity/history.js";
+import { readableSession } from "../../services/auth/session.js";
+import { executeRevoke, listApprovals } from "../../services/chain/approvals.js";
+import { explorerTxUrl, getChainConfig, type ChainName } from "../../services/chain/constants.js";
+import { describePreview, SIMULATION } from "../../services/chain/simulate.js";
+import { getTxStatus, validateHash } from "../../services/chain/tx-status.js";
+import { getWalletBalances } from "../../services/fibrous/balances.js";
+import { executeSend } from "../../services/trade/send.js";
+import type { ToolContext } from "../tools/as-tool.js";
 
 export async function handleGetBalance({ chain }: { chain: string }) {
-	const session = loadSession();
-	if (!session) {
-		throw new Error(`No active session. ${AUTH_HINT}`);
-	}
-
-	const chainConfig = getChainConfig(chain);
-	const client = getPublicClient(chainConfig);
-	const wallet = session.walletAddress as Address;
-
-	const tokensMap = await getTokens(chainConfig);
-	const tokenList = Object.values(tokensMap);
-
-	const [ethBalance, tokenBalances] = await Promise.all([
-		client.getBalance({ address: wallet }),
-		getBalances(tokenList, wallet, chainConfig),
-	]);
-
-	const balances: Record<string, string> = {};
-	balances[chainConfig.nativeSymbol] = formatAmount(ethBalance, 18);
-
-	for (const item of tokenBalances) {
-		const balanceVal = parseFloat(item.balance);
-		if (balanceVal > 0) {
-			const tokenAddr = item.token.address.toLowerCase();
-			const token = tokenList.find((t) => t.address.toLowerCase() === tokenAddr);
-			const symbol = token ? token.symbol : tokenAddr;
-			balances[symbol] = item.balance;
-		}
-	}
-
-	return jsonResult({ wallet: session.walletAddress, chain: chainConfig.name, balances });
+	const config = getChainConfig(chain);
+	const wallet = readableSession().walletAddress as Address;
+	return {
+		wallet,
+		chain: config.name,
+		native: { symbol: config.nativeSymbol, reserve: config.nativeReserve },
+		balances: await getWalletBalances(wallet, config),
+	};
 }
 
-export async function handleSendTokens({
-	amount,
-	recipient,
-	token,
-	chain,
-	simulate,
-}: {
+export interface SendArgs {
 	amount: string;
 	recipient: string;
 	token?: string;
 	chain: string;
 	simulate?: boolean;
-}) {
-	validateAmount(amount);
-	validateAddress(recipient);
+}
 
-	const chainConfig = getChainConfig(chain);
-	const session = requireSession();
-	const walletClient = await getWalletClient(session, chainConfig);
-	const publicClient = getPublicClient(chainConfig);
-	const wallet = session.walletAddress as Address;
-	const to = recipient as Address;
-
-	const isNative = token ? token.toUpperCase() === chainConfig.nativeSymbol : true;
-	const resolvedSymbol = token || chainConfig.nativeSymbol;
-
-	if (isNative) {
-		const amountBaseUnits = parseAmount(amount, 18);
-
-		const estimatedGas = await publicClient.estimateGas({
-			account: wallet,
-			to,
-			value: amountBaseUnits,
-			data: undefined,
-		});
-
-		if (simulate) {
-			return jsonResult({
-				success: true,
-				mode: "SIMULATION (no TX sent)",
-				amount,
-				token: resolvedSymbol,
-				recipient,
-				chain: chainConfig.name,
-				estimatedGas: estimatedGas.toString(),
-			});
-		}
-
-		const hash = await walletClient.sendTransaction({
-			to,
-			value: amountBaseUnits,
-			data: undefined,
-		});
-
-		const explorer = chainConfig.viemChain.blockExplorers?.default.url
-			? `${chainConfig.viemChain.blockExplorers.default.url}/tx/${hash}`
-			: undefined;
-		return jsonResult({
-			txHash: hash,
-			amount,
-			token: resolvedSymbol,
-			recipient,
-			chain: chainConfig.name,
-			explorer,
-		});
-	}
-
-	const resolved = await resolveToken(token!, chainConfig);
-	const amountBaseUnits = parseAmount(amount, resolved.decimals);
-
-	const { request } = await publicClient.simulateContract({
-		address: resolved.address as Address,
-		abi: ERC20_ABI,
-		functionName: "transfer",
-		args: [to, amountBaseUnits],
-		account: wallet,
-	});
-
-	if (simulate) {
-		return jsonResult({
-			success: true,
-			mode: "SIMULATION (no TX sent)",
-			amount,
-			token: resolved.symbol,
-			recipient,
-			chain: chainConfig.name,
-		});
-	}
-
-	const hash = await walletClient.writeContract(request);
-
-	const explorer = chainConfig.viemChain.blockExplorers?.default.url
-		? `${chainConfig.viemChain.blockExplorers.default.url}/tx/${hash}`
-		: undefined;
-	return jsonResult({
-		txHash: hash,
-		amount,
-		token: resolved.symbol,
-		recipient,
-		chain: chainConfig.name,
-		explorer,
-	});
+export async function handleSendTokens(args: SendArgs, { signal, report }: ToolContext) {
+	report("Asking for the transfer to be signed");
+	const outcome = await executeSend({ ...args, signal });
+	const { chain } = outcome;
+	const terms = {
+		amount: outcome.amount,
+		token: outcome.symbol,
+		recipient: outcome.recipient,
+		chain: chain.name,
+	};
+	if (!outcome.simulated) return { txHash: outcome.hash, ...terms, explorer: outcome.explorer };
+	return {
+		success: true,
+		mode: SIMULATION,
+		...terms,
+		...describePreview(outcome, chain),
+	};
 }
 
 export async function handleGetTxStatus({ hash, chain }: { hash: string; chain: string }) {
-	const chainConfig = getChainConfig(chain);
-	const client = getPublicClient(chainConfig);
-
-	const receipt = await client.getTransactionReceipt({ hash: hash as `0x${string}` });
-
-	const explorer = chainConfig.viemChain.blockExplorers?.default.url
-		? `${chainConfig.viemChain.blockExplorers.default.url}/tx/${hash}`
-		: undefined;
-	return jsonResult({
-		hash,
-		status: receipt.status === "success" ? "confirmed" : "reverted",
-		blockNumber: receipt.blockNumber.toString(),
-		from: receipt.from,
-		to: receipt.to ?? null,
-		gasUsed: receipt.gasUsed.toString(),
-		chain: chainConfig.name,
-		explorer,
-	});
+	const config = getChainConfig(chain);
+	const checked = validateHash(hash);
+	return {
+		hash: checked,
+		chain: config.name,
+		...(await getTxStatus(config, checked)),
+		explorer: explorerTxUrl(config, checked),
+	};
 }
 
 export async function handleGetPortfolio() {
+	// Three chains and Aave: loaded when somebody asks.
 	const { getPortfolio } = await import("../../services/portfolio/portfolio.js");
-	const portfolio = await getPortfolio();
-	return jsonResult(portfolio);
+	return getPortfolio();
+}
+
+export async function handleGetActivity({ limit, chain }: { limit: number; chain?: ChainName }) {
+	const transactions = await getHistory(limit, chain);
+	return { count: transactions.length, transactions };
+}
+
+export async function handleGetApprovals({ chain }: { chain: string }) {
+	const config = getChainConfig(chain);
+	const wallet = readableSession().walletAddress as Address;
+	const { approvals, unread } = await listApprovals(wallet, config);
+	return {
+		wallet,
+		chain: config.name,
+		approvals: approvals.map(({ token, spender, amount }) => ({
+			token: token.symbol,
+			amount,
+			spender: spender.name,
+			spenderAddress: spender.address,
+		})),
+		...(unread.length > 0 ? { unread } : {}),
+	};
+}
+
+export interface RevokeArgs {
+	token: string;
+	spender?: string;
+	chain: string;
+	simulate?: boolean;
+}
+
+export async function handleRevokeApproval(args: RevokeArgs, { signal, report }: ToolContext) {
+	const { chain, token, revoked, preview } = await executeRevoke({
+		...args,
+		signal,
+		onSent: (hash, spender) => report(`Revocation for ${spender.name} sent (${hash})`),
+	});
+	const terms = { token: token.symbol, chain: chain.name };
+	if (revoked.length === 0) {
+		return { success: true, ...terms, revoked, message: "Nothing is approved. Nothing to do." };
+	}
+	const steps = revoked.map(({ spender, amount, hash, explorer }) => ({
+		spender: spender.name,
+		spenderAddress: spender.address,
+		allowance: amount,
+		...(hash ? { txHash: hash, explorer } : {}),
+	}));
+	return {
+		success: true,
+		...(args.simulate ? { mode: SIMULATION } : {}),
+		...terms,
+		revoked: steps,
+		...(preview ? describePreview(preview, chain) : {}),
+	};
 }

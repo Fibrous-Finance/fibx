@@ -1,32 +1,35 @@
-import { createPairing } from "../../services/walletconnect/connect.js";
+import { pairWallet } from "../../services/auth/pair.js";
 import { renderQrTerminal } from "../../services/walletconnect/qr.js";
-import { saveSession } from "../../services/auth/session.js";
-import { releaseWalletConnectSession } from "../../services/auth/release.js";
-import { createSpinner, outputResult, outputError, type OutputOptions } from "../../lib/format.js";
+import {
+	createSpinner,
+	outputError,
+	outputResult,
+	type GlobalOptions,
+	type Spinner,
+} from "../../lib/format.js";
+import { confirmKeyLoss, type ReplaceOptions } from "./confirm-key-loss.js";
 
-export async function authConnectCommand(opts: OutputOptions): Promise<void> {
-	// Held outside the try so the catch can stop whichever of these is still
-	// animating — ora only clears its interval on stop()/succeed()/fail(), and
-	// the user declining in their wallet is the most ordinary way to land here.
-	let pairingSpinner: ReturnType<typeof createSpinner> | undefined;
-	let approvalSpinner: ReturnType<typeof createSpinner> | undefined;
+/**
+ * With `--json` this is NDJSON, one compact document per line, so a caller can
+ * parse the URI as soon as it arrives and the result when it comes. Everything
+ * on stdout has to keep to that, errors included.
+ */
+export async function authConnectCommand(
+	opts: Pick<GlobalOptions, "json"> & ReplaceOptions
+): Promise<void> {
+	// Outside the try so the catch can stop it: ora only clears its interval when
+	// told to, and declining in the wallet is the most ordinary way to land there.
+	let spinner: Spinner | undefined;
+	let failed = "Could not open a pairing";
 
 	try {
-		// Before the new pairing, not after: teardown destroys the whole pairing
-		// store, so running it once this command's own pairing exists would take
-		// the new keys with it. Pairing again otherwise leaves the previous
-		// session live in the user's wallet.
-		await releaseWalletConnectSession();
+		await confirmKeyLoss("Connecting a wallet", opts);
 
-		pairingSpinner = createSpinner("Opening a WalletConnect pairing...").start();
-		const { uri, approval } = await createPairing();
-		pairingSpinner.stop();
-		pairingSpinner = undefined;
+		spinner = createSpinner("Opening a WalletConnect pairing...").start();
+		const { uri, approved } = await pairWallet();
+		spinner.stop();
 
 		if (opts.json) {
-			// A machine caller wants the URI, not a picture of it. This is NDJSON:
-			// one compact JSON document per line, so a caller can JSON.parse()
-			// each line as it arrives rather than the whole run as one document.
 			console.log(JSON.stringify({ uri }));
 		} else {
 			console.log(await renderQrTerminal(uri));
@@ -34,40 +37,21 @@ export async function authConnectCommand(opts: OutputOptions): Promise<void> {
 			console.log(uri + "\n");
 		}
 
-		approvalSpinner = createSpinner("Waiting for approval in your wallet...").start();
-		const session = await approval();
-		// createSpinner returns NonTtySpinner whenever stdout is not a TTY —
-		// which is exactly when a script pipes us and passes --json — and its
-		// succeed() writes to stdout. That line would land between the two JSON
-		// documents and break the per-line JSON.parse contract the README
-		// documents. stop() still clears ora's interval on the TTY path, so the
-		// process is not left with a live handle.
-		if (opts.json) approvalSpinner.stop();
-		else approvalSpinner.succeed("Wallet connected");
-		approvalSpinner = undefined;
-
-		saveSession({
-			walletAddress: session.address,
-			createdAt: new Date().toISOString(),
-			type: "walletconnect",
-			wcTopic: session.topic,
-		});
+		failed = "Wallet did not connect";
+		spinner = createSpinner("Waiting for approval in your wallet...").start();
+		const address = await approved();
+		spinner.succeed("Wallet connected");
+		spinner = undefined;
 
 		const result = {
-			address: session.address,
+			address,
 			type: "walletconnect",
 			message: "You're ready to go. Transactions will appear in your wallet for approval.",
 		};
-
-		if (opts.json) {
-			// Compact, matching the uri line above — one JSON document per line.
-			console.log(JSON.stringify(result));
-		} else {
-			outputResult(result, opts);
-		}
+		if (opts.json) console.log(JSON.stringify(result));
+		else outputResult(result, opts);
 	} catch (error) {
-		pairingSpinner?.fail("Could not open a pairing");
-		approvalSpinner?.fail("Wallet did not connect");
-		outputError(error, opts);
+		spinner?.fail(failed);
+		outputError(error, { ...opts, compact: true });
 	}
 }

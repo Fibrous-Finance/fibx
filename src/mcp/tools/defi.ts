@@ -1,74 +1,102 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { handleGetAaveStatus, handleGetAaveMarkets, handleAaveAction } from "../handlers/defi.js";
-import { withErrorHandling } from "./error-handling.js";
+import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import {
+	handleAaveAction,
+	handleGetAaveMarkets,
+	handleGetAaveStatus,
+	type AaveActionArgs,
+} from "../handlers/defi.js";
+import { asTool, asWriteTool } from "./as-tool.js";
+import { amountKey, tokenKey } from "./same-request.js";
+import { AmountInput, SimulateInput, TokenInput } from "./schemas.js";
 
-export function registerDefiTools(server: McpServer): number {
-	server.registerTool(
-		"get_aave_status",
-		{
-			title: "Aave V3 Account Status",
-			description:
-				"Get Aave V3 position health on Base: health factor, total collateral, total debt, and available borrows in USD.",
-			inputSchema: {},
-			annotations: {
-				title: "Aave V3 Position",
-				readOnlyHint: true,
-				destructiveHint: false,
-				openWorldHint: true,
+export function registerDefiTools(server: McpServer): RegisteredTool[] {
+	return [
+		server.registerTool(
+			"get_aave_status",
+			{
+				title: "Aave Position",
+				description:
+					"What the session's wallet has supplied to and borrowed from Aave V3 on Base, per asset and in USD. `healthFactor` is " +
+					"null without debt; below 1 the position is liquidated. `suppliedUSD` is everything supplied, `totalCollateralUSD` " +
+					"only the part that counts against the debt.",
+				inputSchema: {},
+				annotations: {
+					title: "Aave Position",
+					readOnlyHint: true,
+					destructiveHint: false,
+					idempotentHint: true,
+					openWorldHint: true,
+				},
 			},
-		},
-		withErrorHandling(handleGetAaveStatus)
-	);
+			asTool(handleGetAaveStatus)
+		),
 
-	server.registerTool(
-		"get_aave_markets",
-		{
-			title: "Aave V3 Markets",
-			description:
-				"List the active Aave V3 reserves on Base with supply/borrow APY, total supply and total borrow (in token units, not USD), LTV, and whether each is frozen. Always call this before Aave supply/borrow operations. No wallet required.",
-			inputSchema: {},
-			annotations: {
-				title: "Aave V3 Markets",
-				readOnlyHint: true,
-				destructiveHint: false,
-				openWorldHint: true,
+		server.registerTool(
+			"get_aave_markets",
+			{
+				title: "Aave Markets",
+				description:
+					"The Aave V3 markets on Base. Needs no wallet. APYs include compounding; `borrowAPY` is null where the asset cannot be " +
+					"borrowed. A market with an `ltv` of 0% earns interest and gives no borrowing power. A frozen market takes no new supply or " +
+					"borrow, a paused one nothing at all, and a supply past `supplyCap` is refused. Totals, caps and " +
+					"`availableLiquidity` are in tokens, not USD; a cap of null means none.",
+				inputSchema: {},
+				annotations: {
+					title: "Aave Markets",
+					readOnlyHint: true,
+					destructiveHint: false,
+					idempotentHint: true,
+					openWorldHint: true,
+				},
 			},
-		},
-		withErrorHandling(handleGetAaveMarkets)
-	);
+			asTool(handleGetAaveMarkets)
+		),
 
-	server.registerTool(
-		"aave_action",
-		{
-			title: "Aave V3 Action",
-			description:
-				"Execute an Aave V3 action on Base: supply, borrow, repay, or withdraw. ETH supply/repay can auto-wrap and ETH withdraw can auto-unwrap; borrowing the ETH market returns WETH. Use 'max' as amount to repay or withdraw the full balance. Set simulate=true for a no-broadcast operation preview.",
-			inputSchema: {
-				action: z
-					.enum(["supply", "borrow", "repay", "withdraw"])
-					.describe("Aave action to perform"),
-				amount: z
-					.string()
-					.describe(
-						"Amount (e.g. '100', '0.5', 'max'). Use 'max' for full repay/withdraw."
+		server.registerTool(
+			"aave_action",
+			{
+				title: "Aave Supply, Borrow, Repay, Withdraw",
+				description:
+					"Supply, borrow, repay or withdraw on Aave V3, on Base, any approval included. Irreversible: confirm the action, " +
+					"the amount and the token with the user first. Before a borrow or a withdrawal, run it with simulate: true and tell the " +
+					"user `healthFactorBefore` and `healthFactorAfter` (null means no debt; below 1 the position is liquidated). Every step is " +
+					"checked before the first is signed, and the call returns when the last has confirmed. With token ETH, a supply or repayment " +
+					"wraps what is missing in WETH, a withdrawal comes out as ETH, and a borrow pays out WETH. When a later step fails, " +
+					"`details.completed` lists the transactions that already went through, and the error says how to go on from there.",
+				inputSchema: {
+					action: z.enum(["supply", "borrow", "repay", "withdraw"]),
+					amount: AmountInput.describe(
+						"Whole tokens as a plain decimal, like '0.1' or '100'. 'max' repays the whole debt or withdraws the whole supply"
 					),
-				token: z.string().describe("Token symbol (e.g. 'ETH', 'USDC', 'WETH')"),
-				simulate: z
-					.boolean()
-					.optional()
-					.describe("Set true for a no-broadcast operation preview"),
+					token: TokenInput.describe(
+						"Symbol or address of an Aave market, as get_aave_markets lists them, or ETH"
+					),
+					chain: z.enum(["base"]).default("base").describe("Aave is on Base only"),
+					accept_risk: z
+						.boolean()
+						.optional()
+						.describe(
+							"A borrow or withdrawal that leaves the health factor under 1.1 fails with HEALTH_FACTOR. true allows it: only after the user has seen that number and accepts being close to liquidation"
+						),
+					simulate: SimulateInput,
+				},
+				annotations: {
+					title: "Aave Supply, Borrow, Repay, Withdraw",
+					readOnlyHint: false,
+					destructiveHint: true,
+					idempotentHint: false,
+					openWorldHint: true,
+				},
 			},
-			annotations: {
-				title: "Aave V3 Operation",
-				readOnlyHint: false,
-				destructiveHint: true,
-				idempotentHint: false,
-				openWorldHint: true,
-			},
-		},
-		withErrorHandling(handleAaveAction)
-	);
-
-	return 3;
+			asWriteTool(
+				async ({ action, token, amount }: AaveActionArgs) => [
+					action,
+					await tokenKey(token, "base"),
+					amountKey(amount),
+				],
+				handleAaveAction
+			)
+		),
+	];
 }

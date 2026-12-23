@@ -13,10 +13,11 @@ export const FIBX_API_URL_DEFAULT = "https://gmfg2nswbe.eu-west-1.awsapprunner.c
 // allowlist Reown recommends does not apply to a CLI, which has no origin, so
 // the exposure is quota consumption; rotate and republish if that becomes a
 // problem.
-export const WC_PROJECT_ID_DEFAULT = "1c19af9778708c97acf595733be5f30d";
+const WC_PROJECT_ID_DEFAULT = "1c19af9778708c97acf595733be5f30d";
 
 export function getWcProjectId(): string {
-	return process.env.FIBX_WC_PROJECT_ID ?? WC_PROJECT_ID_DEFAULT;
+	// Not `??`: an MCP client passes a setting its user left blank as "".
+	return process.env.FIBX_WC_PROJECT_ID || WC_PROJECT_ID_DEFAULT;
 }
 
 export const WC_STORAGE_FILE = "walletconnect.json";

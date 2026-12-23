@@ -1,22 +1,22 @@
 import chalk from "chalk";
-import ora from "ora";
+import ora, { type Ora } from "ora";
 import { BLUE, MINT, SLATE } from "./brand.js";
-import { FibxError } from "./errors.js";
-import { parseEvmError } from "./parse-evm-error.js";
+import { ErrorCode } from "./errors.js";
+import { explainError } from "./explain-error.js";
 
 // ── Types ────────────────────────────────────────────────────────────
 
-export interface OutputOptions {
+/** The options every command takes. Commander fills in both. */
+export interface GlobalOptions {
 	json: boolean;
-}
-
-export interface GlobalOptions extends OutputOptions {
-	chain?: string;
+	chain: string;
 }
 
 // ── Terminal Hyperlinks ──────────────────────────────────────────────
 
+/** An escape code like a color is, so whatever turns those off turns this off. */
 function hyperlink(text: string, url: string): string {
+	if (!process.stdout.isTTY || chalk.level === 0) return text;
 	return `\x1b]8;;${url}\x07${text}\x1b]8;;\x07`;
 }
 
@@ -39,6 +39,12 @@ function bigintReplacer(_key: string, value: unknown): unknown {
 	return typeof value === "bigint" ? value.toString() : value;
 }
 
+/** Two decimals; "unknown" where nobody has a price, never a reassuring zero. */
+export function formatPercent(value: number | null): string {
+	if (value === null) return "unknown";
+	return `${Math.max(0, value).toFixed(2)}%`;
+}
+
 // ── Result Formatting ────────────────────────────────────────────────
 // Key-value output with semantic coloring and dynamic label width.
 
@@ -47,10 +53,10 @@ export function formatResult(data: Record<string, unknown>, options?: { json?: b
 		return JSON.stringify(data, bigintReplacer, 2);
 	}
 
-	const keys = Object.keys(data);
-	const labelWidth = Math.max(12, ...keys.map((k) => k.length)) + 2;
+	const entries = Object.entries(data).filter(([, value]) => value !== undefined);
+	const labelWidth = Math.max(12, ...entries.map(([key]) => key.length)) + 2;
 
-	return Object.entries(data)
+	return entries
 		.map(([key, value]) => {
 			const label = chalk.dim(key.padEnd(labelWidth));
 			const val =
@@ -72,25 +78,28 @@ export function outputResult(data: Record<string, unknown>, opts: { json?: boole
 	console.log(formatResult(data, { json: opts.json }));
 }
 
+/** The run ended without learning whether its transaction went through. */
+const EXIT_OUTCOME_UNKNOWN = 3;
+
 /**
- * The one way a CLI command reports a failure, with a non-zero exit code.
+ * The one way a CLI command reports a failure, with a non-zero exit code: 3
+ * when a transaction may still land, so `fibx trade … || fibx trade …` can tell
+ * that apart from one that failed, and 1 for everything else.
  *
  * With `--json` the failure is JSON on stdout in one shape —
- * `{ error: true, code, message, details? }` — the same code and message the
- * MCP tools report. Commands used to print the human line even under
- * `--json`, so a script parsing stdout got nothing to parse on failure.
+ * `{ error: true, code, message, details? }` — with the codes the MCP tools
+ * use. `compact` keeps it on one line, for a command that streams one JSON
+ * document per line.
  */
-export function outputError(error: unknown, opts: { json?: boolean }): void {
+export function outputError(error: unknown, opts: { json?: boolean; compact?: boolean }): void {
+	const report = explainError(error);
 	if (opts.json) {
-		const typed = findFibxError(error);
-		const body = typed
-			? typed.toJSON()
-			: { error: true, code: "UNKNOWN_ERROR", message: parseEvmError(error) };
-		process.stdout.write(JSON.stringify(body, bigintReplacer, 2) + "\n");
+		const body = { error: true, ...report };
+		console.log(JSON.stringify(body, bigintReplacer, opts.compact ? undefined : 2));
 	} else {
 		console.error(formatError(error));
 	}
-	process.exitCode = 1;
+	process.exitCode = report.code === ErrorCode.TX_UNCONFIRMED ? EXIT_OUTCOME_UNKNOWN : 1;
 }
 
 // ── Table Formatting ─────────────────────────────────────────────────
@@ -124,40 +133,9 @@ export function formatTable(headers: string[], rows: string[][]): string {
 
 // ── Error Formatting ─────────────────────────────────────────────────
 
-/**
- * Finds a FibxError anywhere in an error's `cause` chain. Exported because the
- * MCP surface needs the same walk: reading only the outermost error reported
- * this branch's refusals as `UNKNOWN_ERROR` with no reason attached.
- *
- * On the WalletConnect path the typed error is never the top-level one: the
- * provider throws from inside viem's transport, and viem wraps what it catches
- * as TransactionExecutionError <- UnknownRpcError <- FibxError. Reading only the
- * outermost error sent those through parseEvmError, which matches no
- * WalletConnect pattern and truncates — so the chain went unnamed and the
- * instruction was cut mid-word.
- *
- * The chain comes from a dependency rather than from us, so the walk tracks what
- * it has seen: a cycle ends the loop instead of hanging.
- */
-export function findFibxError(error: unknown): FibxError | null {
-	const seen = new Set<unknown>();
-	let current: unknown = error;
-
-	while (current && typeof current === "object" && !seen.has(current)) {
-		if (current instanceof FibxError) return current;
-		seen.add(current);
-		current = (current as { cause?: unknown }).cause;
-	}
-
-	return null;
-}
-
 export function formatError(error: unknown): string {
-	const typed = findFibxError(error);
-	if (typed) {
-		return chalk.red(`✖ [${typed.code}] ${typed.message}`);
-	}
-	return chalk.red(`✖ ${parseEvmError(error)}`);
+	const { code, message } = explainError(error);
+	return chalk.red(code === ErrorCode.UNKNOWN_ERROR ? `✖ ${message}` : `✖ [${code}] ${message}`);
 }
 
 // ── Message Helpers ──────────────────────────────────────────────────
@@ -173,11 +151,16 @@ export function warn(msg: string): string {
 // ── Spinner ──────────────────────────────────────────────────────────
 // Returns ora() on TTY, NonTtySpinner on piped/CI output.
 
-export function createSpinner(text: string) {
-	if (!process.stdout.isTTY) {
-		return new NonTtySpinner(text);
-	}
-	return ora({ text, spinner: "dots" });
+export type Spinner = Ora | NonTtySpinner;
+
+export function createSpinner(text: string): Spinner {
+	// Some terminals report a width of zero. ora divides by it and draws forever.
+	if (!process.stdout.isTTY || !process.stderr.columns) return new NonTtySpinner(text);
+
+	// By default ora keeps what is typed off the screen, and Ctrl-C with it: the
+	// terminal no longer makes a signal of it, and nobody reads the key. The
+	// transaction that someone was trying to stop went out.
+	return ora({ text, spinner: "dots", discardStdin: false });
 }
 
 // Minimal shim for non-TTY environments (CI, piped output).
@@ -190,7 +173,8 @@ class NonTtySpinner {
 	constructor(initialText: string) {
 		this.text = initialText;
 	}
-	start(): this {
+	start(text?: string): this {
+		if (text) this.text = text;
 		return this;
 	}
 	stop(): this {
@@ -201,7 +185,7 @@ class NonTtySpinner {
 		return this;
 	}
 	fail(msg?: string): this {
-		if (msg) console.error(formatError(new Error(msg)));
+		if (msg) console.error(chalk.red(`✖ ${msg}`));
 		return this;
 	}
 	info(msg?: string): this {

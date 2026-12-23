@@ -1,13 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { ErrorCode } from "../../lib/errors.js";
+import { FakeNetwork } from "../../testing/network.js";
 import { SUPPORTED_CHAINS } from "../chain/constants.js";
+import { getRouteAndCallData, verifyRoute } from "./route.js";
 
-const mocks = vi.hoisted(() => ({ fetchWithTimeout: vi.fn() }));
-vi.mock("../../lib/fetch.js", () => ({ fetchWithTimeout: mocks.fetchWithTimeout }));
-
-const { getRouteAndCallData, verifyRoute } = await import("./route.js");
-
-const BASE = SUPPORTED_CHAINS.base!;
+const BASE = SUPPORTED_CHAINS.base;
 const ROUTER = "0x274602a953847d807231d2370072f5f4e4594b44";
 const WALLET = "0x1111111111111111111111111111111111111111";
 const USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
@@ -103,7 +100,7 @@ describe("the route response's shape", () => {
 		["a destination that is not an address", { calldataRoute: { destination: "me" } }],
 		["an unknown swap_type", { calldataRoute: { swap_type: 7 } }],
 	])("refuses %s", (_name, overrides) => {
-		refuses(overrides, {}, /Nothing was signed/);
+		refuses(overrides, {}, /the swap was not signed/);
 	});
 
 	// A wrap pair (native → wrapped native) comes back successful with no
@@ -112,7 +109,9 @@ describe("the route response's shape", () => {
 	it("refuses a wrap-pair response that carries no calldata", () => {
 		const wrap = { ...response(), calldata: undefined };
 
-		expect(() => verifyRoute(wrap, BASE, PARAMS)).toThrow(/calldata is .*Nothing was signed/);
+		expect(() => verifyRoute(wrap, BASE, PARAMS)).toThrow(
+			/the swap was not signed: calldata is/
+		);
 	});
 });
 
@@ -128,8 +127,8 @@ describe("the router", () => {
 	});
 
 	it("is pinned to the same address on every offered chain", () => {
-		for (const chain of ["base", "hyperevm", "monad"]) {
-			expect(SUPPORTED_CHAINS[chain]!.routerAddress).toBe(ROUTER);
+		for (const { routerAddress } of Object.values(SUPPORTED_CHAINS)) {
+			expect(routerAddress).toBe(ROUTER);
 		}
 	});
 });
@@ -204,6 +203,12 @@ describe("the calldata against the request", () => {
 		).not.toThrow();
 	});
 
+	// The policy measures a swap's slippage from amount_out, so one that
+	// understates it would make any floor look close.
+	it("refuses an expected output other than the quoted one", () => {
+		refuses({ calldataRoute: { amount_out: "1000000" } }, {}, /not the quoted 1786442/);
+	});
+
 	it("refuses a minimum received below the quote less the slippage", () => {
 		// 1786442 less 0.5% is 1777509.79; 1777000 would let 0.53% go.
 		refuses({ calldataRoute: { min_received: "1777000" } }, {}, /minimum received/);
@@ -213,29 +218,36 @@ describe("the calldata against the request", () => {
 });
 
 describe("getRouteAndCallData", () => {
-	beforeEach(() => vi.clearAllMocks());
-
-	function respond(body: unknown) {
-		mocks.fetchWithTimeout.mockResolvedValue({ ok: true, json: async () => body });
-	}
+	const asked = (network: FakeNetwork) =>
+		network.requests.filter((request) => request.includes("routeAndCallData")).length;
 
 	it("returns a verified response", async () => {
-		respond(response());
+		new FakeNetwork().install();
 
 		await expect(getRouteAndCallData(PARAMS, BASE)).resolves.toMatchObject({
 			router_address: ROUTER,
+			calldata: { route: { amount_in: PARAMS.amount, destination: WALLET } },
 		});
 	});
 
 	// Asking again does not make a response safer to sign.
-	it("refuses without retrying", async () => {
-		respond(
-			response({ top: { router_address: "0x9999999999999999999999999999999999999999" } })
-		);
+	it("refuses a bad one without asking again", async () => {
+		const network = new FakeNetwork().install();
+		network.onRoute = () =>
+			response({ top: { router_address: "0x9999999999999999999999999999999999999999" } });
 
 		await expect(getRouteAndCallData(PARAMS, BASE)).rejects.toMatchObject({
 			code: ErrorCode.ROUTE_REJECTED,
 		});
-		expect(mocks.fetchWithTimeout).toHaveBeenCalledTimes(1);
+		expect(asked(network)).toBe(1);
+	});
+
+	it("tells a pair without a route from a broken response", async () => {
+		const network = new FakeNetwork().install();
+		network.onRoute = () => ({ route: { success: false } });
+
+		await expect(getRouteAndCallData(PARAMS, BASE)).rejects.toMatchObject({
+			code: ErrorCode.ROUTE_NOT_FOUND,
+		});
 	});
 });

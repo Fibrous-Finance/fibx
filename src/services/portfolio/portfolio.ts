@@ -1,138 +1,128 @@
 import type { Address } from "viem";
-import { AUTH_HINT, loadSession } from "../auth/session.js";
+import { readableSession } from "../auth/session.js";
 import { CHAIN_NAMES, getChainConfig, type ChainConfig } from "../chain/constants.js";
-import { getPublicClient } from "../chain/client.js";
-import { getTokens, type Token } from "../fibrous/tokens.js";
+import { getPublicClient } from "../chain/rpc.js";
+import { getAavePosition, type AaveBalance, type AaveSupply } from "../defi/position.js";
 import { getBalances } from "../fibrous/balances.js";
+import { getTokens, PRICE_MAX_AGE_MS } from "../fibrous/tokens.js";
+import { ErrorCode, FibxError } from "../../lib/errors.js";
+import { explainError } from "../../lib/explain-error.js";
 import { formatAmount } from "../../lib/parseAmount.js";
-import { AaveService } from "../defi/aave.js";
 import { buildChainAssets, sumUsd, type Asset } from "./assets.js";
 
-interface ChainPortfolio {
+export interface ChainPortfolio {
 	chain: string;
+	/** Most valuable first. */
 	assets: Asset[];
+	/** Of the assets that have a price. */
 	totalUsd: number;
 }
 
-interface DeFiPosition {
+export interface DeFiPosition {
 	protocol: string;
 	chain: string;
+	/** Everything supplied. `collateralUsd` is the part of it that backs the debt. */
+	suppliedUsd: number;
 	collateralUsd: number;
 	debtUsd: number;
-	healthFactor: string;
+	/** suppliedUsd less debtUsd. */
 	netUsd: number;
+	/** Null without debt. */
+	healthFactor: number | null;
+	supplies: AaveSupply[];
+	borrows: AaveBalance[];
 }
 
 export interface Portfolio {
 	wallet: string;
 	chains: ChainPortfolio[];
 	defi: DeFiPosition[];
+	/** Of what could be read and has a price. */
 	totalUsd: number;
+	/** What the total is missing, and why. Absent when it is the whole. */
+	incomplete?: { source: string; reason: string }[];
 }
 
-function getNativePrice(tokens: Record<string, Token>, chainConfig: ChainConfig): number {
-	const wrapped = Object.values(tokens).find(
-		(t) => t.address.toLowerCase() === chainConfig.wrappedNativeAddress.toLowerCase()
-	);
-	return wrapped?.price ? parseFloat(wrapped.price) : 0;
-}
-
-async function fetchChainPortfolio(
-	chainConfig: ChainConfig,
-	wallet: Address
-): Promise<ChainPortfolio> {
-	const client = getPublicClient(chainConfig);
-	const tokensMap = await getTokens(chainConfig);
-	const tokenList = Object.values(tokensMap);
-
-	const [nativeBalance, tokenBalances] = await Promise.all([
-		client.getBalance({ address: wallet }),
-		getBalances(tokenList, wallet, chainConfig),
+async function readChain(chain: ChainConfig, wallet: Address): Promise<ChainPortfolio> {
+	const tokens = await getTokens(chain, PRICE_MAX_AGE_MS);
+	const [native, held] = await Promise.all([
+		getPublicClient(chain).getBalance({ address: wallet }),
+		getBalances(tokens, wallet, chain),
 	]);
-
-	const assets = buildChainAssets(
-		{
-			symbol: chainConfig.nativeSymbol,
-			balance: formatAmount(nativeBalance, 18),
-			price: getNativePrice(tokensMap, chainConfig),
-		},
-		tokenBalances,
-		tokenList,
-		chainConfig.nativeTokenAddress
-	);
-
-	return {
-		chain: chainConfig.name,
-		assets,
-		totalUsd: sumUsd(assets),
-	};
+	const assets = buildChainAssets(formatAmount(native, 18), held, tokens, chain);
+	return { chain: chain.name, assets, totalUsd: sumUsd(assets) };
 }
 
-async function fetchAavePosition(wallet: Address): Promise<DeFiPosition | null> {
-	try {
-		const chainConfig = getChainConfig("base");
-		const aave = new AaveService(chainConfig);
-		const data = await aave.getUserAccountData(wallet);
-
-		const collateral = parseFloat(data.totalCollateralUSD);
-		const debt = parseFloat(data.totalDebtUSD);
-
-		if (collateral === 0 && debt === 0) return null;
-
-		return {
+async function readAave(wallet: Address): Promise<DeFiPosition[]> {
+	const position = await getAavePosition(wallet);
+	if (position.supplies.length === 0 && position.borrows.length === 0) return [];
+	return [
+		{
 			protocol: "Aave V3",
 			chain: "base",
-			collateralUsd: collateral,
-			debtUsd: debt,
-			healthFactor: data.healthFactor,
-			netUsd: collateral - debt,
-		};
-	} catch {
-		return null;
-	}
+			suppliedUsd: position.suppliedUsd,
+			collateralUsd: position.collateralUsd,
+			debtUsd: position.borrowedUsd,
+			netUsd: position.netUsd,
+			healthFactor: position.healthFactor,
+			supplies: position.supplies,
+			borrows: position.borrows,
+		},
+	];
 }
 
+/**
+ * Everything the wallet has, on every chain and in Aave.
+ *
+ * One source failing does not take the others down, but it is named: a wallet
+ * with 19,000 dollars on Base once printed as one with 45, with nothing to say
+ * that Base had not answered.
+ */
 export async function getPortfolio(): Promise<Portfolio> {
-	const session = loadSession();
-	if (!session) {
-		throw new Error(`No active session. ${AUTH_HINT}`);
-	}
+	const wallet = readableSession().walletAddress as Address;
 
-	const wallet = session.walletAddress as Address;
-	const chainNames = CHAIN_NAMES;
-
-	const results = await Promise.allSettled([
-		...chainNames.map((name) => fetchChainPortfolio(getChainConfig(name), wallet)),
-		fetchAavePosition(wallet),
-	]);
-
-	const chains: ChainPortfolio[] = [];
-	const defi: DeFiPosition[] = [];
-
-	for (let i = 0; i < chainNames.length; i++) {
-		const result = results[i];
-		if (result.status === "fulfilled" && result.value) {
-			const portfolio = result.value as ChainPortfolio;
-			if (portfolio.assets.length > 0) {
-				chains.push(portfolio);
-			}
+	const incomplete: NonNullable<Portfolio["incomplete"]> = [];
+	const orMissing = async <T>(source: string, read: () => Promise<T>): Promise<T | null> => {
+		try {
+			return await read();
+		} catch (error) {
+			incomplete.push({ source, reason: explainError(error).message });
+			return null;
 		}
+	};
+	const [aave, ...perChain] = await Promise.all([
+		orMissing("Aave V3 on base", () => readAave(wallet)),
+		...CHAIN_NAMES.map((name) =>
+			orMissing(name, async () => readChain(getChainConfig(name), wallet))
+		),
+	]);
+	if (incomplete.length === CHAIN_NAMES.length + 1) {
+		throw new FibxError(
+			ErrorCode.RPC_ERROR,
+			`Nothing could be read. ${incomplete.map(({ source, reason }) => `${source}: ${reason}`).join(" ")}`,
+			{ incomplete }
+		);
 	}
 
-	const aaveResult = results[chainNames.length];
-	if (aaveResult.status === "fulfilled" && aaveResult.value) {
-		defi.push(aaveResult.value as DeFiPosition);
+	const chains = perChain.filter((chain) => chain !== null);
+	for (const { chain, assets } of chains) {
+		const unpriced = assets.filter(({ usdValue }) => usdValue === null);
+		if (unpriced.length === 0) continue;
+		const symbols = unpriced.map(({ symbol }) => symbol).join(", ");
+		incomplete.push({ source: chain, reason: `No current price for ${symbols}.` });
 	}
 
-	chains.sort((a, b) => b.totalUsd - a.totalUsd);
-
-	const chainTotal = chains.reduce((sum, c) => sum + c.totalUsd, 0);
-	const defiTotal = defi.reduce((sum, d) => sum + d.netUsd, 0);
-
+	const defi = aave ?? [];
+	const totalUsd =
+		chains.reduce((sum, chain) => sum + chain.totalUsd, 0) +
+		defi.reduce((sum, position) => sum + position.netUsd, 0);
 	return {
 		wallet,
-		chains,
+		chains: chains
+			.filter(({ assets }) => assets.length > 0)
+			.sort((a, b) => b.totalUsd - a.totalUsd),
 		defi,
-		totalUsd: chainTotal + defiTotal,
+		totalUsd,
+		...(incomplete.length > 0 ? { incomplete } : {}),
 	};
 }

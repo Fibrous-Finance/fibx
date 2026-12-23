@@ -1,8 +1,9 @@
-import { createCipheriv, createDecipheriv, randomBytes, createHash } from "node:crypto";
-import { chmodSync, linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from "node:crypto";
+import { linkSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { paths } from "../../lib/config.js";
 import { ErrorCode, FibxError } from "../../lib/errors.js";
+import { errnoOf, readPrivateFile } from "../../lib/files.js";
 
 const ALGO = "aes-256-gcm";
 const IV_LEN = 12; // NIST SP 800-38D optimal for AES-GCM
@@ -34,20 +35,10 @@ function undecryptable(reason: string, options?: { cause?: unknown }): FibxError
 function readKeyFile(): Buffer | null {
 	let raw: string;
 	try {
-		raw = readFileSync(KEY_FILE, "utf-8");
+		raw = readPrivateFile(KEY_FILE);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		if (errnoOf(error) === "ENOENT") return null;
 		throw undecryptable(`the key file at ${KEY_FILE} could not be read.`, { cause: error });
-	}
-
-	// The same reason session.ts re-asserts 0600 on every save: open() applies a
-	// mode only when it creates the file, so a key file left loose by an older
-	// version or by hand stays loose unless it is tightened here. Best effort —
-	// a file this process cannot chmod can still be read.
-	try {
-		chmodSync(KEY_FILE, 0o600);
-	} catch {
-		// noop
 	}
 
 	const hex = raw.trim();
@@ -72,25 +63,25 @@ function readKeyFile(): Buffer | null {
 function createKeyFile(): Buffer {
 	const key = randomBytes(32);
 	const hex = key.toString("hex");
-	mkdirSync(dirname(KEY_FILE), { recursive: true });
+	mkdirSync(dirname(KEY_FILE), { recursive: true, mode: 0o700 });
 
 	const tmp = `${KEY_FILE}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-	writeFileSync(tmp, hex, { encoding: "utf-8", mode: 0o600, flag: "wx" });
 	try {
+		writeFileSync(tmp, hex, { encoding: "utf-8", mode: 0o600, flag: "wx" });
 		try {
 			linkSync(tmp, KEY_FILE);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+			if (errnoOf(error) === "EEXIST") throw error;
 			writeFileSync(KEY_FILE, hex, { encoding: "utf-8", mode: 0o600, flag: "wx" });
 		}
 		return key;
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		if (errnoOf(error) !== "EEXIST") throw error;
 		const existing = readKeyFile();
 		if (!existing) throw error;
 		return existing;
 	} finally {
-		unlinkSync(tmp);
+		rmSync(tmp, { force: true });
 	}
 }
 
@@ -103,17 +94,7 @@ function createKeyFile(): Buffer {
  * exist when the ciphertext was made can only fail, so a missing file on that
  * path is reported rather than filled in.
  */
-function getEncryptionKey({ create }: { create: boolean }): Buffer {
-	// Env var takes precedence (for CI/Docker)
-	const envSecret = process.env.FIBX_SESSION_SECRET;
-	if (envSecret) {
-		if (HEX_KEY.test(envSecret)) {
-			return Buffer.from(envSecret, "hex");
-		}
-		// If not hex, derive key from the secret string
-		return createHash("sha256").update(envSecret).digest();
-	}
-
+function machineKey({ create }: { create: boolean }): Buffer {
 	const existing = readKeyFile();
 	if (existing) return existing;
 	if (create) return createKeyFile();
@@ -121,23 +102,75 @@ function getEncryptionKey({ create }: { create: boolean }): Buffer {
 	throw undecryptable(`there is no key file at ${KEY_FILE} and FIBX_SESSION_SECRET is not set.`);
 }
 
-/** Encrypt plaintext → hex string (iv + tag + ciphertext) */
-export function encryptPrivateKey(privateKey: string): string {
-	const key = getEncryptionKey({ create: true });
-	const iv = randomBytes(IV_LEN);
+const PASSPHRASE_PREFIX = "scrypt1:";
+const SALT_LEN = 16;
+const derived = new Map<string, Buffer>();
 
-	const cipher = createCipheriv(ALGO, key, iv, { authTagLength: TAG_LEN });
-	const encrypted = Buffer.concat([cipher.update(privateKey, "utf8"), cipher.final()]);
-	const tag = cipher.getAuthTag();
-
-	return Buffer.concat([iv, tag, encrypted]).toString("hex");
+/**
+ * A secret that is not a key already is a passphrase, and people choose weak
+ * ones: the cost (128 MB, a third of a second) is what stands between a copied
+ * session.json and a dictionary. Kept for the process, which an MCP server
+ * would otherwise pay for on every transaction.
+ */
+function keyFromPassphrase(passphrase: string, salt: Buffer): Buffer {
+	const id = `${salt.toString("hex")}:${passphrase}`;
+	let key = derived.get(id);
+	if (!key) {
+		key = scryptSync(passphrase, salt, 32, { N: 2 ** 17, r: 8, p: 1, maxmem: 2 ** 28 });
+		derived.set(id, key);
+	}
+	return key;
 }
 
-/** Decrypt hex string → plaintext */
-export function decryptPrivateKey(hex: string): string {
-	const key = getEncryptionKey({ create: false });
-	const buf = Buffer.from(hex, "hex");
+/** The secret from the environment, and whether it is a passphrase rather than a key. */
+function envSecret(): { secret: string; isPassphrase: boolean } | null {
+	const secret = process.env.FIBX_SESSION_SECRET;
+	return secret ? { secret, isPassphrase: !HEX_KEY.test(secret) } : null;
+}
 
+/** True for a key encrypted under a passphrase before it was stretched with scrypt. */
+export function isOutdatedCiphertext(ciphertext: string): boolean {
+	return envSecret()?.isPassphrase === true && !ciphertext.startsWith(PASSPHRASE_PREFIX);
+}
+
+/** Encrypt plaintext → hex string (iv + tag + ciphertext), after its salt for a passphrase. */
+export function encryptPrivateKey(privateKey: string): string {
+	const env = envSecret();
+	if (env?.isPassphrase) {
+		const salt = randomBytes(SALT_LEN);
+		return `${PASSPHRASE_PREFIX}${salt.toString("hex")}:${seal(privateKey, keyFromPassphrase(env.secret, salt))}`;
+	}
+	return seal(privateKey, env ? Buffer.from(env.secret, "hex") : machineKey({ create: true }));
+}
+
+/** Decrypt what encryptPrivateKey returned → plaintext */
+export function decryptPrivateKey(ciphertext: string): string {
+	const env = envSecret();
+	if (ciphertext.startsWith(PASSPHRASE_PREFIX)) {
+		const [salt = "", body = ""] = ciphertext.slice(PASSPHRASE_PREFIX.length).split(":");
+		if (!env) {
+			throw undecryptable("it was encrypted with FIBX_SESSION_SECRET, which is not set.");
+		}
+		return open(body, keyFromPassphrase(env.secret, Buffer.from(salt, "hex")));
+	}
+	if (!env) return open(ciphertext, machineKey({ create: false }));
+	return open(
+		ciphertext,
+		env.isPassphrase
+			? createHash("sha256").update(env.secret).digest()
+			: Buffer.from(env.secret, "hex")
+	);
+}
+
+function seal(plaintext: string, key: Buffer): string {
+	const iv = randomBytes(IV_LEN);
+	const cipher = createCipheriv(ALGO, key, iv, { authTagLength: TAG_LEN });
+	const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+	return Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("hex");
+}
+
+function open(hex: string, key: Buffer): string {
+	const buf = Buffer.from(hex, "hex");
 	const iv = buf.subarray(0, IV_LEN);
 	const tag = buf.subarray(IV_LEN, IV_LEN + TAG_LEN);
 	const ciphertext = buf.subarray(IV_LEN + TAG_LEN);
@@ -148,11 +181,11 @@ export function decryptPrivateKey(hex: string): string {
 		return decipher.update(ciphertext).toString("utf8") + decipher.final("utf8");
 	} catch (error) {
 		// GCM authenticates: a wrong key fails here rather than producing garbage.
-		const source = process.env.FIBX_SESSION_SECRET
-			? "FIBX_SESSION_SECRET"
-			: `the key file at ${KEY_FILE}`;
-		throw undecryptable(`${source} is not the key it was encrypted with.`, {
-			cause: error,
-		});
+		throw undecryptable(
+			envSecret()
+				? "FIBX_SESSION_SECRET is not the key it was encrypted with. If the key was imported without one, unset it."
+				: `the key file at ${KEY_FILE} is not the key it was encrypted with.`,
+			{ cause: error }
+		);
 	}
 }

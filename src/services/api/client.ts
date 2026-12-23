@@ -1,110 +1,118 @@
+import { z } from "zod";
 import { ErrorCode, FibxError } from "../../lib/errors.js";
 import { FIBX_API_URL_DEFAULT } from "../../lib/config.js";
+import { plainText } from "../../lib/text.js";
 
-const REQUEST_TIMEOUT_MS = 30_000; // 30 seconds
+const REQUEST_TIMEOUT_MS = 30_000;
 
 function getBaseUrl(): string {
-	return process.env.FIBX_API_URL ?? FIBX_API_URL_DEFAULT;
+	// Not `??`: an MCP client passes a setting its user left blank as "".
+	return process.env.FIBX_API_URL || FIBX_API_URL_DEFAULT;
 }
 
-interface ApiOptions {
-	token?: string;
-	timeoutMs?: number;
+const errorSchema = z.object({ error: z.object({ message: z.string() }) });
+const issuesSchema = z.array(z.object({ message: z.string() }));
+
+/**
+ * The server's own words. When its validator turned the request down, they are
+ * a list of issues as JSON, and the sentences are inside.
+ */
+function serverMessage(body: unknown): string | undefined {
+	const parsed = errorSchema.safeParse(body);
+	if (!parsed.success) return undefined;
+	const { message } = parsed.data.error;
+	if (!message.startsWith("[")) return plainText(message, 300) || undefined;
+	try {
+		const issues = issuesSchema.parse(JSON.parse(message));
+		return plainText(issues.map((issue) => issue.message).join(". "), 300) || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function failure({ status, headers }: Response, body: unknown, signedIn: boolean): FibxError {
+	// Without a token there is no session to expire: a mistyped one-time code is
+	// a 401 as well.
+	if (status === 401 && signedIn) {
+		return new FibxError(
+			ErrorCode.SESSION_EXPIRED,
+			"Session expired. Run `fibx auth login <email>` to sign in again."
+		);
+	}
+	if (status === 429) {
+		const seconds = Number(headers.get("retry-after"));
+		const wait = seconds > 0 ? ` in ${seconds} seconds` : " in a minute";
+		return new FibxError(ErrorCode.PRIVY_ERROR, `Too many attempts. Try again${wait}.`);
+	}
+	return new FibxError(
+		ErrorCode.PRIVY_ERROR,
+		serverMessage(body) ?? `fibx-server answered with an error (${status}).`
+	);
 }
 
 async function request<T>(
 	path: string,
 	body: Record<string, unknown>,
-	options?: ApiOptions
+	schema: z.ZodType<T>,
+	token?: string
 ): Promise<T> {
-	const url = `${getBaseUrl()}${path}`;
-	const timeout = options?.timeoutMs ?? REQUEST_TIMEOUT_MS;
-
-	const headers: Record<string, string> = {
-		"Content-Type": "application/json",
-	};
-
-	if (options?.token) {
-		headers.Authorization = `Bearer ${options.token}`;
-	}
-
-	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), timeout);
-
+	let response: Response;
 	try {
-		const res = await fetch(url, {
+		response = await fetch(`${getBaseUrl()}${path}`, {
 			method: "POST",
-			headers,
+			headers: {
+				"Content-Type": "application/json",
+				...(token ? { Authorization: `Bearer ${token}` } : {}),
+			},
 			body: JSON.stringify(body),
-			signal: controller.signal,
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 		});
-
-		if (!res.ok) {
-			const errorBody = await res
-				.json()
-				.catch(() => ({ error: { message: res.statusText } }));
-			const msg =
-				(errorBody as { error?: { message?: string } })?.error?.message ??
-				`API error (${res.status})`;
-			throw new FibxError(ErrorCode.PRIVY_ERROR, msg);
-		}
-
-		return (await res.json()) as T;
 	} catch (error) {
-		if (error instanceof FibxError) throw error;
-
-		if (error instanceof DOMException && error.name === "AbortError") {
-			throw new FibxError(
-				ErrorCode.PRIVY_ERROR,
-				`Request to ${path} timed out after ${timeout / 1000}s. Is fibx-server running?`
-			);
-		}
-
 		throw new FibxError(
 			ErrorCode.PRIVY_ERROR,
-			`Failed to connect to fibx-server at ${getBaseUrl()}. Is the server running?`
+			`Could not reach fibx-server at ${getBaseUrl()}. Check the connection and try again.`,
+			undefined,
+			{ cause: error }
 		);
-	} finally {
-		clearTimeout(timer);
 	}
+
+	const answer: unknown = await response.json().catch(() => null);
+	if (!response.ok) throw failure(response, answer, token !== undefined);
+	const parsed = schema.safeParse(answer);
+	if (parsed.success) return parsed.data;
+	throw new FibxError(
+		ErrorCode.PRIVY_ERROR,
+		`What answers at ${getBaseUrl()} is not fibx-server. Check FIBX_API_URL if you set it.`
+	);
 }
 
-export async function apiLogin(email: string): Promise<{ success: boolean; message: string }> {
-	return request("/auth/login", { email });
+const sentSchema = z.object({ success: z.literal(true) });
+
+export async function apiLogin(email: string): Promise<void> {
+	await request("/auth/login", { email }, sentSchema);
 }
 
-export interface VerifyResponse {
-	userId: string;
-	walletId: string;
-	walletAddress: string;
-	token: string;
-	isExisting: boolean;
+const verifiedSchema = z.object({
+	userId: z.string(),
+	walletId: z.string(),
+	walletAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+	token: z.string(),
+	isExisting: z.boolean(),
+});
+
+export async function apiVerify(
+	email: string,
+	code: string
+): Promise<z.infer<typeof verifiedSchema>> {
+	return request("/auth/verify", { email, code }, verifiedSchema);
 }
 
-export async function apiVerify(email: string, code: string): Promise<VerifyResponse> {
-	return request("/auth/verify", { email, code });
-}
+const signedSchema = z.object({ signedTransaction: z.string() });
 
 export async function apiSignTransaction(
 	walletId: string,
 	transaction: Record<string, unknown>,
 	token: string
-): Promise<{ signedTransaction: string }> {
-	return request("/sign/transaction", { walletId, transaction }, { token });
-}
-
-export async function apiSignMessage(
-	walletId: string,
-	message: string | Record<string, unknown>,
-	token: string
-): Promise<{ signature: string }> {
-	return request("/sign/message", { walletId, message }, { token });
-}
-
-export async function apiSignTypedData(
-	walletId: string,
-	typedData: Record<string, unknown>,
-	token: string
-): Promise<{ signature: string }> {
-	return request("/sign/typed-data", { walletId, typedData }, { token });
+): Promise<z.infer<typeof signedSchema>> {
+	return request("/sign/transaction", { walletId, transaction }, signedSchema, token);
 }

@@ -1,38 +1,37 @@
+import { isValidNamespacesRequest } from "@walletconnect/utils";
+import { isHash, type Address, type Hash, type Hex } from "viem";
 import type { ChainConfig } from "../chain/constants.js";
-import { getSignClient } from "./client.js";
+import { getSignClient, withTimeout } from "./client.js";
 import { getActiveSession } from "./connect.js";
-import { caip2, sessionHasChain } from "./namespaces.js";
+import { isDecline, isWalletAnswer, withReason } from "./errors.js";
+import { caip2, SEND_TRANSACTION } from "./namespaces.js";
 import { ErrorCode, FibxError } from "../../lib/errors.js";
-import { assertAllowed } from "../policy/enforce.js";
-
-/** Requests that only make sense against the wallet's own key. */
-const READ_ONLY_REJECT = new Set(["eth_signTransaction"]);
+import { plainText } from "../../lib/text.js";
+import { signWithinPolicy } from "../policy/enforce.js";
 
 export interface WalletConnectProvider {
 	request(args: { method: string; params?: unknown[] }): Promise<unknown>;
 }
 
-/**
- * A wallet's JSON-RPC response — e.g. rejecting a transaction — rejects
- * `signClient.request` with a plain `{ code, message }` object, not an Error
- * instance: @walletconnect/jsonrpc-provider's requestStrict rejects with the
- * error straight off the wire. A relay or socket failure throws a real Error
- * instead, so the two are told apart by shape rather than guessed at.
- */
-function isWalletRejection(error: unknown): error is { code: number; message: string } {
-	return (
-		typeof error === "object" &&
-		error !== null &&
-		!(error instanceof Error) &&
-		typeof (error as { code?: unknown }).code === "number" &&
-		typeof (error as { message?: unknown }).message === "string"
-	);
+/** The fields of an eth_sendTransaction viem fills in for a wallet. */
+interface WalletTransaction {
+	from?: Address;
+	to?: Address;
+	value?: Hex;
+	data?: Hex;
 }
+
+/** As long as the SDK gives one attempt to connect. */
+const CONNECT_WITHIN_MS = 15_000;
 
 /**
  * An EIP-1193 shim viem's `custom()` transport can wrap. Every request is
  * pinned to one chain, because a WalletConnect session can hold several and the
  * wallet needs to be told which one this call belongs to.
+ *
+ * It answers two methods and refuses the rest: a signature request that did not
+ * come through eth_sendTransaction would reach the phone without the policy
+ * having seen it.
  */
 export function createWalletConnectProvider(
 	topic: string,
@@ -40,61 +39,91 @@ export function createWalletConnectProvider(
 ): WalletConnectProvider {
 	const chainId = caip2(chain.id);
 
-	async function send(method: string, params: unknown[]): Promise<unknown> {
+	async function askWallet(tx: WalletTransaction): Promise<Hash> {
 		const signClient = await getSignClient();
+		let answer: unknown;
 		try {
-			return await signClient.request({ topic, chainId, request: { method, params } });
+			answer = await signClient.request({
+				topic,
+				chainId,
+				request: { method: SEND_TRANSACTION, params: [tx] },
+			});
 		} catch (error) {
-			// The most common outcome here is the user declining in their wallet;
-			// that must not escape as a raw, non-FibxError rejection.
-			if (isWalletRejection(error)) {
-				// Wallets are not obliged to say why. Zerion sends an empty
-				// message on Cancel, which left the sentence trailing a colon.
-				const reason = error.message.trim();
+			if (isDecline(error)) {
 				throw new FibxError(
-					ErrorCode.WALLET_ERROR,
-					reason
-						? `Wallet rejected the request: ${reason}`
-						: "Wallet rejected the request."
+					ErrorCode.WALLET_REJECTED,
+					withReason("Wallet rejected the request", error)
 				);
 			}
+			// The request was delivered, so this is not "nothing happened". The
+			// prompt can stay on the phone for minutes and still be approved, and
+			// a wallet that reports an error may have signed before it.
 			throw new FibxError(
-				ErrorCode.WALLET_ERROR,
-				`WalletConnect request failed: ${
-					error instanceof Error ? error.message : String(error)
-				}`
+				ErrorCode.TX_UNCONFIRMED,
+				isWalletAnswer(error)
+					? `The wallet reported "${plainText(error.message) || error.code}", but may have sent the transaction ` +
+							"all the same. Check its activity before trying again."
+					: "The wallet did not answer in time. If the request is still open there, approving it will send " +
+							"the transaction — check the wallet before trying again.",
+				undefined,
+				{ cause: error }
 			);
 		}
+		if (typeof answer === "string" && isHash(answer)) return answer;
+		throw new FibxError(
+			ErrorCode.TX_UNCONFIRMED,
+			"The wallet approved the request but returned no transaction hash. Check the wallet's activity before trying again."
+		);
 	}
 
 	/**
-	 * A session only carries the chains the wallet approved at pairing time.
-	 * signClient.request validates chainId and method against those namespaces
-	 * locally and throws before anything reaches the relay, so a missing chain
-	 * cannot be repaired by sending it a request scoped to that chain — and
-	 * wallet_addEthereumChain is not a method this client negotiates either, so
-	 * it would fail the same local check. Tell the user what to do instead of
-	 * pretending the wallet refused a request it was never asked.
+	 * A session carries only what the wallet approved when it was paired.
+	 * signClient.request checks that too, before anything reaches the relay, but
+	 * throws the same kind of error as for a wallet that never answered. Checked
+	 * here, "it was never asked" does not turn into "it may have been sent".
+	 *
+	 * No request can add a chain to a session, so the user is told what does.
 	 */
-	async function ensureChain(): Promise<void> {
-		const session = await getActiveSession(topic);
-		if (sessionHasChain(session.namespaces, chain.id)) return;
+	async function assertApproved(): Promise<void> {
+		const { namespaces } = await getActiveSession(topic);
+		if (isValidNamespacesRequest(namespaces, chainId, SEND_TRANSACTION)) return;
 
 		throw new FibxError(
 			ErrorCode.UNSUPPORTED_CHAIN,
-			`Your wallet did not approve ${chain.name} for this session. Add ${chain.name} ` +
-				`in your wallet, then run \`fibx auth connect\` again so the new chain is ` +
-				`included.`
+			`Your wallet did not approve transactions on ${chain.name} for this session. ` +
+				`Make sure ${chain.name} is set up in the wallet, then run \`fibx auth connect\` to pair again.`
 		);
+	}
+
+	/**
+	 * A request made without a connection is not refused either: the SDK queues
+	 * it, and gives up a minute later without knowing whether it was delivered.
+	 * And without the subscription the wallet's answer has nowhere to go. So both
+	 * come first, while "nothing was asked" is still true.
+	 */
+	async function assertConnected(): Promise<void> {
+		const { relayer } = (await getSignClient()).core;
+		const connect = async () => {
+			if (!relayer.connected) await relayer.transportOpen();
+			if (!(await relayer.subscriber.isSubscribed(topic))) await relayer.subscribe(topic);
+		};
+		try {
+			await withTimeout(connect(), CONNECT_WITHIN_MS);
+		} catch (error) {
+			throw new FibxError(
+				ErrorCode.WALLET_ERROR,
+				"The WalletConnect relay cannot be reached, so nothing was asked of the wallet. " +
+					"Check the internet connection and try again.",
+				undefined,
+				{ cause: error }
+			);
+		}
 	}
 
 	return {
 		async request({ method, params = [] }) {
 			// viem asks the transport for the chain id before every
-			// eth_sendTransaction — and writeContract routes through
-			// sendTransaction, so Aave's writes ask too. For a bare-address
-			// (json-rpc) account with a chain on the client it is the only extra
-			// method viem emits. The session negotiates signing methods only, so
+			// eth_sendTransaction. The session negotiates that one method only, so
 			// signClient.request() would reject eth_chainId locally against the
 			// approved namespaces and no transaction could ever complete.
 			//
@@ -105,29 +134,35 @@ export function createWalletConnectProvider(
 			// current chain need not be the one this request is CAIP-2 scoped to.
 			if (method === "eth_chainId") return `0x${chain.id.toString(16)}`;
 
-			if (READ_ONLY_REJECT.has(method)) {
+			if (method !== SEND_TRANSACTION) {
 				throw new FibxError(
 					ErrorCode.WALLET_ERROR,
-					`${method} is not available over WalletConnect. The wallet signs and ` +
-						`broadcasts in one step, so FibX uses eth_sendTransaction instead.`
+					`${method} is not available over WalletConnect. FibX asks the wallet only for ${SEND_TRANSACTION}.`
 				);
 			}
 
-			if (method === "eth_sendTransaction") {
-				// The wallet path has no local account, so the fields arrive as
-				// hex in the params. Checking here means a refusal never becomes
-				// a confusing request on the user's phone.
-				const tx = (params[0] ?? {}) as { to?: string; value?: string };
-				assertAllowed({
+			// The policy comes first, so a refusal neither waits for the relay nor
+			// lights up the phone.
+			const tx = (params[0] ?? {}) as WalletTransaction;
+			return signWithinPolicy(
+				{
 					chain: chain.name,
+					from: tx.from,
 					to: tx.to,
 					value: tx.value ? BigInt(tx.value) : 0n,
-				});
-
-				await ensureChain();
-			}
-
-			return send(method, params);
+					data: tx.data,
+				},
+				{
+					sign: async () => {
+						await assertApproved();
+						await assertConnected();
+						return askWallet(tx);
+					},
+					hashOf: (hash) => hash,
+					provesUnsigned: (error) =>
+						!(error instanceof FibxError && error.code === ErrorCode.TX_UNCONFIRMED),
+				}
+			);
 		},
 	};
 }

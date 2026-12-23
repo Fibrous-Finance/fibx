@@ -1,29 +1,19 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
 	readFileSync,
 	readdirSync,
-	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
-import { ErrorCode } from "../../lib/errors.js";
 import type * as NodeFs from "node:fs";
-
-// env-paths ignores XDG_CONFIG_HOME on macOS, so an env var would leave this
-// suite pointed at the developer's real key file — the one file it must never
-// touch. Mock the config module instead, as session.test.ts does.
-const { configDir } = await vi.hoisted(async () => {
-	const { mkdtempSync } = await import("node:fs");
-	const { tmpdir } = await import("node:os");
-	const { join: joinPath } = await import("node:path");
-	return { configDir: mkdtempSync(joinPath(tmpdir(), "fibx-crypto-")) };
-});
-
-vi.mock("../../lib/config.js", () => ({ paths: { config: configDir } }));
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { paths } from "../../lib/config.js";
+import { ErrorCode } from "../../lib/errors.js";
+import { resetMachine, WALLET_KEY } from "../../testing/wallet.js";
+import { decryptPrivateKey, encryptPrivateKey } from "./crypto.js";
 
 // linkSync passes through unless a test sets a failure code, to stand in for a
 // filesystem without hard links.
@@ -41,52 +31,65 @@ vi.mock("node:fs", async (importOriginal) => {
 	};
 });
 
-const { encryptPrivateKey, decryptPrivateKey } = await import("./crypto.js");
-
-const KEY_FILE = join(configDir, "encryption-key");
-const PRIVATE_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+const KEY_FILE = join(paths.config, "encryption-key");
 const KEY_A = "a".repeat(64);
 const KEY_B = "b".repeat(64);
-const previousSecret = process.env.FIBX_SESSION_SECRET;
+const PASSPHRASE = "correct horse battery staple";
+const HEX_SECRET = `${"c0ffee".repeat(10)}0123`;
+
+/**
+ * WALLET_KEY as released versions stored it. Never to be regenerated: a format or
+ * a cost parameter changed without a way to read these locks people out of what
+ * may be the only copy of their key.
+ */
+const STORED = {
+	/** Under PASSPHRASE, stretched with scrypt. */
+	stretched:
+		"scrypt1:12fd5bb422dbc9dce3ebd8fc20e97f48:01bd75e18a5508a3625c5e7909f7bbea1fb67993eded37abf2e53564a9494e0f049c1fa39bab4f81492cd176a43538dd6abf8b78a80e7c97d125f3dfd200264dbd4d2af9d519b2a83cf5bcca0c71887c1f54943ca8979af2fb1c46ff928f",
+	/** Under PASSPHRASE, hashed once, through 0.10. */
+	hashed: "9240859db0ac6fd379b2bfe553b61ad76a3be504bcc9492f6187b80e041176eafa0af53460dcca599e74d2cc0339110fc54dd0a9d5dd32ec0aec00e861cf9918ad39925960ad7855511e65a8b13e765ca4b78905b4713eeca1a3c40069a8",
+	/** Under HEX_SECRET, which is the key itself. */
+	hex: "04a8de22aa18d2041b19b8b0f04044d1260b21cb275376e81f15b0831d77d2dd13e04801c833a078d3bf1dfe771852c2fafb660b60c47dd490d7ad782cef3c72c8e136d366740a1bece5f6f4c7f1ff56c9264221192a200f09aef289461c",
+};
 
 function writeKeyFile(contents: string): void {
-	mkdirSync(configDir, { recursive: true });
+	mkdirSync(paths.config, { recursive: true });
 	writeFileSync(KEY_FILE, contents, "utf-8");
 }
 
-beforeEach(() => {
-	// A secret in the developer's shell would bypass the key file entirely.
-	delete process.env.FIBX_SESSION_SECRET;
-	rmSync(configDir, { recursive: true, force: true });
-});
+const useSecret = (secret: string) => vi.stubEnv("FIBX_SESSION_SECRET", secret);
+
+/** For tests that stretch a passphrase, which is slow on purpose, on a busy machine. */
+const SLOW = { timeout: 30_000 };
+
+beforeEach(resetMachine);
 
 afterEach(() => {
-	if (previousSecret === undefined) delete process.env.FIBX_SESSION_SECRET;
-	else process.env.FIBX_SESSION_SECRET = previousSecret;
-	rmSync(configDir, { recursive: true, force: true });
+	vi.unstubAllEnvs();
 	linkFailure.code = null;
 });
 
 describe("first run", () => {
 	it("creates the key file 0600 and round-trips through it", () => {
-		const encrypted = encryptPrivateKey(PRIVATE_KEY);
+		const encrypted = encryptPrivateKey(WALLET_KEY);
 
 		expect(readFileSync(KEY_FILE, "utf-8")).toMatch(/^[0-9a-f]{64}$/);
 		expect(statSync(KEY_FILE).mode & 0o777).toBe(0o600);
-		expect(decryptPrivateKey(encrypted)).toBe(PRIVATE_KEY);
+		expect(decryptPrivateKey(encrypted)).toBe(WALLET_KEY);
 	});
 
-	it("leaves no temporary file behind", () => {
-		encryptPrivateKey(PRIVATE_KEY);
+	it("leaves no temporary file behind, in a directory only its owner can list", () => {
+		encryptPrivateKey(WALLET_KEY);
 
-		expect(readdirSync(configDir)).toEqual(["encryption-key"]);
+		expect(readdirSync(paths.config)).toEqual(["encryption-key"]);
+		expect(statSync(paths.config).mode & 0o777).toBe(0o700);
 	});
 
 	it("reuses the key it created instead of making another", () => {
-		encryptPrivateKey(PRIVATE_KEY);
+		encryptPrivateKey(WALLET_KEY);
 		const first = readFileSync(KEY_FILE, "utf-8");
 
-		encryptPrivateKey(PRIVATE_KEY);
+		encryptPrivateKey(WALLET_KEY);
 
 		expect(readFileSync(KEY_FILE, "utf-8")).toBe(first);
 	});
@@ -96,12 +99,12 @@ describe("first run", () => {
 	it("falls back to an exclusive create where hard links are unsupported", () => {
 		linkFailure.code = "EPERM";
 
-		const encrypted = encryptPrivateKey(PRIVATE_KEY);
+		const encrypted = encryptPrivateKey(WALLET_KEY);
 
 		expect(readFileSync(KEY_FILE, "utf-8")).toMatch(/^[0-9a-f]{64}$/);
 		expect(statSync(KEY_FILE).mode & 0o777).toBe(0o600);
-		expect(readdirSync(configDir)).toEqual(["encryption-key"]);
-		expect(decryptPrivateKey(encrypted)).toBe(PRIVATE_KEY);
+		expect(readdirSync(paths.config)).toEqual(["encryption-key"]);
+		expect(decryptPrivateKey(encrypted)).toBe(WALLET_KEY);
 	});
 });
 
@@ -110,7 +113,7 @@ describe("an existing key file", () => {
 		writeKeyFile(KEY_A);
 		chmodSync(KEY_FILE, 0o644);
 
-		encryptPrivateKey(PRIVATE_KEY);
+		encryptPrivateKey(WALLET_KEY);
 
 		expect(statSync(KEY_FILE).mode & 0o777).toBe(0o600);
 	});
@@ -127,7 +130,7 @@ describe("an invalid key file", () => {
 	it("is left byte for byte unchanged when encrypting", () => {
 		writeKeyFile(damaged);
 
-		expect(() => encryptPrivateKey(PRIVATE_KEY)).toThrow(
+		expect(() => encryptPrivateKey(WALLET_KEY)).toThrow(
 			expect.objectContaining({ code: ErrorCode.DECRYPTION_FAILED })
 		);
 		expect(readFileSync(KEY_FILE, "utf-8")).toBe(damaged);
@@ -135,7 +138,7 @@ describe("an invalid key file", () => {
 
 	it("is left byte for byte unchanged when decrypting, and the error names it", () => {
 		writeKeyFile(KEY_A);
-		const encrypted = encryptPrivateKey(PRIVATE_KEY);
+		const encrypted = encryptPrivateKey(WALLET_KEY);
 		writeKeyFile(damaged);
 
 		let thrown: unknown;
@@ -155,36 +158,95 @@ describe("an invalid key file", () => {
 	});
 });
 
-describe("a decryption failure", () => {
-	it("is DECRYPTION_FAILED when the key file holds a different valid key", () => {
+describe("FIBX_SESSION_SECRET", SLOW, () => {
+	it.each([
+		["a passphrase", PASSPHRASE, STORED.stretched],
+		["a passphrase, through 0.10", PASSPHRASE, STORED.hashed],
+		["64 hex characters", HEX_SECRET, STORED.hex],
+	])("opens what was stored under it as %s", (_what, secret, stored) => {
+		useSecret(secret);
+
+		expect(decryptPrivateKey(stored)).toBe(WALLET_KEY);
+	});
+
+	it("is used instead of a key file, which is not created", () => {
+		useSecret(HEX_SECRET);
+
+		expect(decryptPrivateKey(encryptPrivateKey(WALLET_KEY))).toBe(WALLET_KEY);
+		expect(existsSync(KEY_FILE)).toBe(false);
+	});
+
+	/**
+	 * People choose weak ones. Hashed once and unsalted, a copied session.json
+	 * could be tried against a dictionary at billions of guesses a second, and
+	 * against everybody's session at once.
+	 */
+	it("is salted, and not merely hashed, when it is a passphrase", () => {
+		useSecret(PASSPHRASE);
+		const [first, second] = [encryptPrivateKey(WALLET_KEY), encryptPrivateKey(WALLET_KEY)];
+		const [, salt, body] = first.split(":");
+
+		expect(second.split(":")[1]).not.toBe(salt);
+		// The body alone is what one round of SHA-256 used to open.
+		expect(() => decryptPrivateKey(body!)).toThrow(/not the key it was encrypted with/);
+		expect([first, second].map(decryptPrivateKey)).toEqual([WALLET_KEY, WALLET_KEY]);
+	});
+});
+
+describe("a decryption failure", SLOW, () => {
+	it("names the key file when that holds a different key, and leaves it alone", () => {
 		writeKeyFile(KEY_A);
-		const encrypted = encryptPrivateKey(PRIVATE_KEY);
+		const encrypted = encryptPrivateKey(WALLET_KEY);
 		writeKeyFile(KEY_B);
 
 		expect(() => decryptPrivateKey(encrypted)).toThrow(
-			expect.objectContaining({ code: ErrorCode.DECRYPTION_FAILED })
+			expect.objectContaining({
+				code: ErrorCode.DECRYPTION_FAILED,
+				message: expect.stringContaining(
+					`${KEY_FILE} is not the key it was encrypted with`
+				),
+			})
 		);
 		expect(readFileSync(KEY_FILE, "utf-8")).toBe(KEY_B);
 	});
 
-	// Imported with the secret set, run once without it: the key file never
-	// existed, so there is nothing to decrypt with — and making one now would
-	// only hide that.
-	it("is DECRYPTION_FAILED, and creates no key file, when FIBX_SESSION_SECRET goes missing", () => {
-		process.env.FIBX_SESSION_SECRET = "a secret for ci";
-		const encrypted = encryptPrivateKey(PRIVATE_KEY);
-		delete process.env.FIBX_SESSION_SECRET;
+	it.each([
+		["another passphrase", STORED.stretched, "another passphrase"],
+		["another hex key", STORED.hex, KEY_B],
+		["a hex key where it was a passphrase", STORED.stretched, HEX_SECRET],
+		["a passphrase where it was a hex key", STORED.hex, PASSPHRASE],
+	])("names FIBX_SESSION_SECRET when that is %s", (_what, stored, secret) => {
+		useSecret(secret);
 
-		expect(() => decryptPrivateKey(encrypted)).toThrow(
-			expect.objectContaining({ code: ErrorCode.DECRYPTION_FAILED })
+		expect(() => decryptPrivateKey(stored)).toThrow(
+			expect.objectContaining({
+				code: ErrorCode.DECRYPTION_FAILED,
+				message: expect.stringContaining("FIBX_SESSION_SECRET is not the key"),
+			})
+		);
+	});
+
+	// Imported with the secret set, run once without it: the key file never
+	// existed, so there is nothing to decrypt with, and making one now would
+	// only hide that.
+	it.each([
+		["a passphrase", STORED.stretched, "encrypted with FIBX_SESSION_SECRET, which is not set"],
+		["a hex key", STORED.hex, "FIBX_SESSION_SECRET is not set"],
+	])("says that FIBX_SESSION_SECRET is missing when it was %s", (_what, stored, reason) => {
+		expect(() => decryptPrivateKey(stored)).toThrow(
+			expect.objectContaining({
+				code: ErrorCode.DECRYPTION_FAILED,
+				message: expect.stringContaining(reason),
+			})
 		);
 		expect(existsSync(KEY_FILE)).toBe(false);
 	});
 
-	it("is DECRYPTION_FAILED when FIBX_SESSION_SECRET appears after a key-file import", () => {
-		const encrypted = encryptPrivateKey(PRIVATE_KEY);
-		process.env.FIBX_SESSION_SECRET = "a secret for ci";
+	// The key file is still there and still right; only the secret is in the way.
+	it("says to unset FIBX_SESSION_SECRET when that was set after a key-file import", () => {
+		const encrypted = encryptPrivateKey(WALLET_KEY);
+		useSecret(PASSPHRASE);
 
-		expect(() => decryptPrivateKey(encrypted)).toThrow(/FIBX_SESSION_SECRET is not the key/);
+		expect(() => decryptPrivateKey(encrypted)).toThrow(/imported without one, unset it/);
 	});
 });

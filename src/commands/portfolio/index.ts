@@ -1,87 +1,70 @@
 import chalk from "chalk";
 import { getPortfolio, type Portfolio } from "../../services/portfolio/portfolio.js";
-import {
-	createSpinner,
-	formatResult,
-	formatTable,
-	outputError,
-	type OutputOptions,
-} from "../../lib/format.js";
 import { MINT } from "../../lib/brand.js";
+import { runCommand } from "../../lib/cli-helpers.js";
+import { formatResult, formatTable, warn, type GlobalOptions } from "../../lib/format.js";
+import { formatTokens, formatUsd, paintHealthFactor } from "../defi/format.js";
 
-function formatUsd(value: number): string {
-	return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-}
+const RULE = chalk.dim(`  ${"═".repeat(52)}`);
 
 function printPortfolio(portfolio: Portfolio): void {
-	const shortAddr = `${portfolio.wallet.slice(0, 6)}...${portfolio.wallet.slice(-4)}`;
-	console.log();
-	console.log(chalk.bold.hex(MINT)(`  Portfolio — ${shortAddr}`));
-	console.log(chalk.dim("  " + "═".repeat(52)));
+	const { wallet, chains, defi, totalUsd, incomplete } = portfolio;
+	console.log(
+		chalk.bold.hex(MINT)(`\n  Portfolio — ${wallet.slice(0, 6)}...${wallet.slice(-4)}`)
+	);
+	console.log(RULE);
 
-	for (const chain of portfolio.chains) {
-		if (chain.assets.length === 0) continue;
-
-		console.log();
-		console.log(chalk.bold.white(`  ${chain.chain}`));
-
+	for (const { chain, assets } of chains) {
+		console.log(chalk.bold.white(`\n  ${chain}`));
 		console.log(
 			formatTable(
 				["Token", "Balance", "USD Value"],
-				chain.assets.map((asset) => [
-					asset.symbol,
-					parseFloat(asset.balance).toFixed(4),
-					formatUsd(asset.usdValue),
+				assets.map(({ symbol, balance, usdValue }) => [
+					symbol,
+					formatTokens(balance),
+					formatUsd(usdValue),
 				])
 			)
 		);
 	}
 
-	if (portfolio.defi.length > 0) {
-		for (const pos of portfolio.defi) {
-			console.log();
-			console.log(chalk.bold.white(`  DeFi — ${pos.protocol} (${pos.chain})`));
-
-			const hf = parseFloat(pos.healthFactor);
-			const hfStr = hf > 100 ? "Safe (>100)" : hf.toFixed(2);
-			const hfColor = hf > 2 ? chalk.green : hf > 1.2 ? chalk.yellow : chalk.red;
-
-			console.log(
-				formatResult({
-					collateral: formatUsd(pos.collateralUsd),
-					debt: `-${formatUsd(pos.debtUsd)}`,
-					healthFactor: hfColor(hfStr),
-					netPosition: formatUsd(pos.netUsd),
-				})
-			);
-		}
+	for (const position of defi) {
+		console.log(chalk.bold.white(`\n  DeFi — ${position.protocol} (${position.chain})`));
+		console.log(
+			formatResult({
+				supplied: formatUsd(position.suppliedUsd),
+				debt: formatUsd(position.debtUsd),
+				healthFactor: paintHealthFactor(position.healthFactor),
+				netPosition: formatUsd(position.netUsd),
+			})
+		);
 	}
 
-	console.log();
-	console.log(chalk.dim("  " + "═".repeat(52)));
-	console.log(
-		formatResult({
-			totalPortfolioUsd: chalk.bold.hex(MINT)(formatUsd(portfolio.totalUsd)),
-		})
-	);
+	console.log(`\n${RULE}`);
+	const total = chalk.bold.hex(MINT)(formatUsd(totalUsd));
+	if (!incomplete) {
+		console.log(formatResult({ totalPortfolioUsd: total }));
+	} else {
+		console.log(formatResult({ partialTotalUsd: total }));
+		console.log(`\n${warn("This is not everything. Missing from the total:")}`);
+		for (const { source, reason } of incomplete) console.log(`    ${source}: ${reason}`);
+	}
 	console.log();
 }
 
-export async function portfolioCommand(opts: OutputOptions): Promise<void> {
-	const spinner = createSpinner("Fetching portfolio across all chains...").start();
-
-	try {
-		const portfolio = await getPortfolio();
-
-		spinner.succeed("Portfolio loaded");
-
-		if (opts.json) {
-			console.log(JSON.stringify(portfolio, null, 2));
-		} else {
-			printPortfolio(portfolio);
-		}
-	} catch (error) {
-		spinner.fail("Failed to load portfolio");
-		outputError(error, opts);
-	}
+export async function portfolioCommand(opts: Pick<GlobalOptions, "json">): Promise<void> {
+	await runCommand(
+		{ doing: "Reading every chain...", failed: "Could not read the portfolio" },
+		async (spinner) => {
+			const portfolio = await getPortfolio();
+			if (portfolio.incomplete) spinner.warn("Portfolio loaded in part");
+			else spinner.succeed("Portfolio loaded");
+			return portfolio;
+		},
+		(portfolio) => {
+			if (opts.json) console.log(JSON.stringify(portfolio, null, 2));
+			else printPortfolio(portfolio);
+		},
+		opts
+	);
 }

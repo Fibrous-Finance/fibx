@@ -1,6 +1,8 @@
-import { readFileSync, writeFileSync, mkdirSync, unlinkSync, chmodSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { lstatSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
 import { paths } from "../../lib/config.js";
+import { errnoOf, readPrivateFile, withFileLock, writePrivateFile } from "../../lib/files.js";
+import { ErrorCode, FibxError } from "../../lib/errors.js";
 import { policySchema, type Policy } from "./types.js";
 
 export function policyPath(): string {
@@ -20,14 +22,15 @@ export function policyPath(): string {
 export function loadPolicy(): Policy | null | "unreadable" {
 	let raw: string;
 	try {
-		raw = readFileSync(policyPath(), "utf-8");
+		raw = readPrivateFile(policyPath());
 	} catch (error) {
 		// Absent means no policy, which permits. Anything else means a file is
-		// there and cannot be read — a permission error, or a directory where a
-		// file should be — and that must refuse rather than silently lift every
-		// limit the user set.
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-		return "unreadable";
+		// there and cannot be read — a permission error, a directory where a
+		// file should be, a link into a volume that is not mounted — and that
+		// must refuse rather than silently lift every limit the user set.
+		const isAbsent =
+			errnoOf(error) === "ENOENT" && !lstatSync(policyPath(), { throwIfNoEntry: false });
+		return isAbsent ? null : "unreadable";
 	}
 
 	try {
@@ -37,17 +40,33 @@ export function loadPolicy(): Policy | null | "unreadable" {
 	}
 }
 
-/** Written 0600: the policy describes what this machine will sign for. */
 export function savePolicy(policy: Policy): void {
-	const filePath = policyPath();
-	mkdirSync(dirname(filePath), { recursive: true });
-	writeFileSync(filePath, JSON.stringify(policy, null, 2), {
-		encoding: "utf-8",
-		mode: 0o600,
+	writePrivateFile(policyPath(), JSON.stringify(policySchema.parse(policy), null, 2));
+}
+
+/**
+ * Changes the policy as one step, so the CLI and the app editing it at the same
+ * moment cannot each write back a copy without the other's rule.
+ *
+ * `change` returns the new policy, or null to leave the file alone. An
+ * unreadable file is refused: writing over it would discard whatever it holds.
+ */
+export async function updatePolicy(
+	change: (current: Policy) => Policy | null
+): Promise<Policy | null> {
+	return withFileLock(policyPath(), () => {
+		const current = loadPolicy();
+		if (current === "unreadable") {
+			throw new FibxError(
+				ErrorCode.POLICY_BLOCKED,
+				`Policy at ${policyPath()} cannot be read. Fix it, or run \`fibx policy clear --yes\` to start over.`,
+				{ rule: "unreadable" }
+			);
+		}
+		const next = change(current ?? {});
+		if (next) savePolicy(next);
+		return next;
 	});
-	// mode on writeFileSync only applies when the file is created, so an
-	// existing file keeps whatever permissions it had. Re-assert them.
-	chmodSync(filePath, 0o600);
 }
 
 export function clearPolicy(): void {
@@ -59,7 +78,6 @@ export function clearPolicy(): void {
 		// swallowed EACCES and EPERM too, so `fibx policy clear` on a
 		// read-only config directory said "Signing policy removed" while the
 		// policy was still on disk and still enforced.
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-		throw error;
+		if (errnoOf(error) !== "ENOENT") throw error;
 	}
 }

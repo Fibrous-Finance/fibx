@@ -1,101 +1,98 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { RULE_HELP } from "../../services/policy/rules.js";
+import { fromClient } from "../consent.js";
 import { handleClearPolicyRule, handleGetPolicy, handleSetPolicyRule } from "../handlers/policy.js";
-import { withErrorHandling } from "./error-handling.js";
+import { asTool } from "./as-tool.js";
 
-export function registerPolicyTools(server: McpServer): number {
-	server.registerTool(
-		"get_policy",
-		{
-			title: "Read the Signing Policy",
-			description:
-				"Read the local signing policy that bounds every transaction fibx signs. " +
-				"Returns active with its rules, absent when nothing is set, or unreadable " +
-				"when a file is present but cannot be parsed — which refuses everything.",
-			inputSchema: {},
-			annotations: {
+/** Shared with the app's own versions of these tools. */
+export const SetRuleInput = {
+	rule: z.string().max(200).describe(`One of: ${RULE_HELP}`),
+	value: z
+		.string()
+		.max(5_000)
+		.describe(
+			"A decimal amount in whole tokens, a percentage for maxSlippage, a date (YYYY-MM-DD) for expiry, or a comma-separated list"
+		),
+};
+
+export const ClearRuleInput = {
+	// min(1): an empty form field sends "", which is not a rule.
+	rule: z.string().min(1).max(200).optional().describe("The rule to remove"),
+	// A literal rather than a boolean default: removing everything has to be
+	// said, not reached by leaving `rule` out.
+	all: z
+		.literal(true)
+		.optional()
+		.describe("true removes the whole policy. Pass this or `rule`, not both"),
+};
+
+export function registerPolicyTools(server: McpServer): RegisteredTool[] {
+	return [
+		server.registerTool(
+			"get_policy",
+			{
 				title: "Signing Policy",
-				// Reads one file. No session write, no chain call, no relay.
-				readOnlyHint: true,
-				destructiveHint: false,
-				openWorldHint: false,
+				description:
+					"The limits the user put on what FibX signs, from a file on their machine. `active` comes with the rules, `absent` " +
+					"means nothing is limited, and `unreadable` means the file is damaged and nothing will be signed.",
+				inputSchema: {},
+				annotations: {
+					title: "Signing Policy",
+					readOnlyHint: true,
+					destructiveHint: false,
+					idempotentHint: true,
+					openWorldHint: false,
+				},
 			},
-		},
-		withErrorHandling(handleGetPolicy)
-	);
+			asTool(handleGetPolicy)
+		),
 
-	server.registerTool(
-		"set_policy_rule",
-		{
-			title: "Set a Signing Policy Rule",
-			description:
-				"Set one rule on the local signing policy. Rules: expiry, allowedChains, " +
-				"<chain>.maxValue, <chain>.allowedDestinations. Lists are comma-separated. " +
-				"maxValue caps the native value of one transaction and does not bound token " +
-				"amounts — an ERC-20 transfer carries value 0. allowedDestinations checks a " +
-				"transaction's `to` address; a token transfer's `to` is the token's contract, " +
-				"not the recipient, so it cannot limit who receives tokens. Swaps, approvals " +
-				"and Aave calls go to a router, pool or token contract, which must be listed too.",
-			inputSchema: {
-				rule: z
-					.string()
-					.describe(
-						"expiry, allowedChains, <chain>.maxValue or <chain>.allowedDestinations"
-					),
-				value: z.string().describe("The value; comma-separated for lists"),
-			},
-			annotations: {
+		server.registerTool(
+			"set_policy_rule",
+			{
 				title: "Set Policy Rule",
-				// Writes the file that bounds every signature. Hosts key their
-				// approval prompt off this, and a rule can loosen as well as
-				// tighten, so it must never claim to be read-only. It also must
-				// not claim to be additive: setting an existing rule *replaces*
-				// its value — a lower maxValue can widen back to a higher one —
-				// which is exactly the kind of update the SDK's destructiveHint
-				// exists to flag. Downgrading it to false would contradict
-				// clear_policy_rule's destructiveHint: true for the same
-				// consequence: a cap that stops binding.
-				readOnlyHint: false,
-				destructiveHint: true,
-				openWorldHint: false,
+				description:
+					"Set one limit on what FibX signs, replacing its previous value. Tightening works at once. Anything that would let " +
+					"FibX sign more than now is put to the user first. maxValue, dailyValue and maxFee count the native coin; maxToken " +
+					"and dailyToken count one token (base.maxToken.USDC). The daily ones cover a rolling 24 hours. allowedRecipients " +
+					"limits who can receive coins and tokens. allowedDestinations limits the contracts and addresses a transaction is " +
+					"sent to, which for a token is the token's contract, so it does not limit who receives tokens.",
+				inputSchema: SetRuleInput,
+				annotations: {
+					title: "Set Policy Rule",
+					// Replaces an existing rule, and hosts key their approval
+					// prompt off this: it must never claim to be additive.
+					readOnlyHint: false,
+					destructiveHint: true,
+					idempotentHint: true,
+					openWorldHint: false,
+				},
 			},
-		},
-		withErrorHandling(handleSetPolicyRule)
-	);
+			asTool((args: { rule: string; value: string }, { signal }) =>
+				handleSetPolicyRule(args, fromClient(server, signal))
+			)
+		),
 
-	server.registerTool(
-		"clear_policy_rule",
-		{
-			title: "Remove a Signing Policy Rule",
-			description:
-				"Remove one rule from the local signing policy with `rule`, or remove the " +
-				"whole policy with `all: true`. Removing everything leaves nothing limiting " +
-				"what this wallet will sign. Exactly one of `rule` or `all` must be given — " +
-				"a call naming neither or both is rejected.",
-			inputSchema: {
-				// min(1): an explicit empty string must not be silently treated
-				// the same as a valid rule name — a blank form field in the
-				// panel sends "", not omission.
-				rule: z.string().min(1).optional().describe("The rule to remove"),
-				// A required literal rather than a boolean default: the
-				// whole-policy delete must be an explicit, recognisable call,
-				// not something reached by omitting `rule` and letting silence
-				// read as consent.
-				all: z
-					.literal(true)
-					.optional()
-					.describe("Set to true to remove the whole policy, instead of `rule`"),
+		server.registerTool(
+			"clear_policy_rule",
+			{
+				title: "Remove Policy Rule",
+				description:
+					"Remove one limit with `rule`, or the whole policy with `all: true`. Either lets FibX sign more than now, so the user " +
+					"is asked first. Never use it to get past a POLICY_BLOCKED refusal.",
+				inputSchema: ClearRuleInput,
+				annotations: {
+					title: "Remove Policy Rule",
+					readOnlyHint: false,
+					destructiveHint: true,
+					idempotentHint: true,
+					openWorldHint: false,
+				},
 			},
-			annotations: {
-				title: "Clear Policy Rule",
-				// Removing the policy lifts every bound there is.
-				readOnlyHint: false,
-				destructiveHint: true,
-				openWorldHint: false,
-			},
-		},
-		withErrorHandling(handleClearPolicyRule)
-	);
-
-	return 3;
+			asTool((args: { rule?: string; all?: true }, { signal }) =>
+				handleClearPolicyRule(args, fromClient(server, signal))
+			)
+		),
+	];
 }

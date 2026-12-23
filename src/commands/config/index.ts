@@ -1,116 +1,75 @@
-import type { Command } from "commander";
 import chalk from "chalk";
+import { CHAIN_NAMES, getChainConfig, SUPPORTED_CHAINS } from "../../services/chain/constants.js";
 import { configService } from "../../services/config/config.js";
-import { SUPPORTED_CHAINS } from "../../services/chain/constants.js";
-import { success, warn, formatError } from "../../lib/format.js";
-import { BLUE } from "../../lib/brand.js";
+import { setCustomRpc } from "../../services/config/rpc-url.js";
+import { runCommand } from "../../lib/cli-helpers.js";
+import { outputError, outputResult, success, warn, type GlobalOptions } from "../../lib/format.js";
 
-export function registerConfigCommands(program: Command) {
-	const configCmd = program
-		.command("config")
-		.description("Manage fibx configuration (RPC URLs, etc.)");
+type JsonOption = Pick<GlobalOptions, "json">;
 
-	configCmd
-		.command("set-rpc")
-		.description("Set a custom RPC URL for a specific chain")
-		.argument("<chain>", "Chain name (base, hyperevm, monad)")
-		.argument("<url>", "RPC URL")
-		.addHelpText(
-			"after",
-			"\nExamples:\n  $ fibx config set-rpc base https://my-rpc.example.com\n  $ fibx config set-rpc monad https://rpc.monad.xyz"
-		)
-		.action((chain, url) => {
-			if (!SUPPORTED_CHAINS[chain]) {
-				console.error(formatError(new Error(`Unsupported chain: ${chain}`)));
-				console.log(
-					chalk.gray(`Supported chains: ${Object.keys(SUPPORTED_CHAINS).join(", ")}`)
-				);
-				process.exitCode = 1;
-				return;
-			}
+export async function setRpcCommand(name: string, url: string, opts: JsonOption): Promise<void> {
+	await runCommand(
+		{ doing: "Asking the endpoint which chain it serves...", failed: "RPC not changed" },
+		async () => {
+			const chain = getChainConfig(name);
+			await setCustomRpc(chain, url);
+			return chain.name;
+		},
+		(chain) => {
+			if (opts.json) outputResult({ ok: true, chain, url }, opts);
+			else console.log(success(`${chain} now goes through ${url}`));
+		},
+		opts
+	);
+}
 
-			try {
-				new URL(url); // Validate URL format
-			} catch {
-				console.error(formatError(new Error("Invalid URL format.")));
-				process.exitCode = 1;
-				return;
-			}
+export function getRpcCommand(name: string, opts: JsonOption): void {
+	try {
+		const chain = getChainConfig(name).name;
+		const custom = configService.getRpcUrl(chain);
+		const builtIn = SUPPORTED_CHAINS[chain].rpcUrls;
+		if (opts.json) {
+			outputResult({ chain, url: custom ?? builtIn[0], custom: !!custom, builtIn }, opts);
+			return;
+		}
+		console.log(custom ? `${chalk.bold("Custom:")} ${custom}` : chalk.bold("Built-in:"));
+		for (const url of builtIn) console.log(custom ? chalk.dim(`  unused: ${url}`) : `  ${url}`);
+	} catch (error) {
+		outputError(error, opts);
+	}
+}
 
-			configService.setRpcUrl(chain, url);
-			console.log(success(`Updated RPC for ${chain} to: ${url}`));
+export function listConfigCommand(opts: JsonOption): void {
+	try {
+		const { rpcUrls } = configService.getConfig();
+		// A file can still hold a chain FibX has since dropped.
+		const custom = CHAIN_NAMES.flatMap((name) => {
+			const url = rpcUrls[name];
+			return url ? [[name, url] as const] : [];
 		});
+		if (opts.json) {
+			outputResult({ rpcUrls: Object.fromEntries(custom) }, opts);
+			return;
+		}
+		console.log(chalk.bold("\n  Custom RPCs"));
+		if (custom.length === 0)
+			console.log(chalk.dim("  None. Every chain uses its built-in list."));
+		for (const [name, url] of custom) console.log(`    ${name.padEnd(12)} ${url}`);
+		console.log();
+	} catch (error) {
+		outputError(error, opts);
+	}
+}
 
-	configCmd
-		.command("get-rpc")
-		.description("Get the current RPC URL for a chain")
-		.argument("<chain>", "Chain name")
-		.action((chain) => {
-			const customUrl = configService.getRpcUrl(chain);
-			const defaultUrl = SUPPORTED_CHAINS[chain]?.rpcUrl;
+export function resetRpcCommand(name: string | undefined, opts: JsonOption): void {
+	try {
+		const chain = name === undefined ? undefined : getChainConfig(name).name;
+		const changed = chain ? configService.resetRpcUrl(chain) : configService.resetAll();
 
-			if (!defaultUrl) {
-				console.error(formatError(new Error(`Unsupported chain: ${chain}`)));
-				process.exitCode = 1;
-				return;
-			}
-
-			if (customUrl) {
-				console.log(chalk.bold("Current (Custom):"), chalk.hex(BLUE)(customUrl));
-				console.log(chalk.gray("Default:"), chalk.dim(defaultUrl));
-			} else {
-				console.log(chalk.bold("Current (Default):"), defaultUrl);
-			}
-		});
-
-	configCmd
-		.command("list")
-		.description("List all configuration")
-		.action(() => {
-			const config = configService.getConfig();
-			console.log(chalk.bold.hex(BLUE)("\n  Custom RPCs"));
-			if (Object.keys(config.rpcUrls).length === 0) {
-				console.log(chalk.gray("  (None set)"));
-			} else {
-				for (const [chain, url] of Object.entries(config.rpcUrls)) {
-					console.log(`    ${chalk.white(chain.padEnd(12))} ${chalk.hex(BLUE)(url)}`);
-				}
-			}
-			console.log("");
-		});
-
-	configCmd
-		.command("reset-rpc")
-		.description("Reset custom RPC URL(s) to default")
-		.argument("[chain]", "Chain name (omit to reset all)")
-		.action((chain?: string) => {
-			if (chain) {
-				if (!SUPPORTED_CHAINS[chain]) {
-					console.error(formatError(new Error(`Unsupported chain: ${chain}`)));
-					console.log(
-						chalk.gray(`Supported chains: ${Object.keys(SUPPORTED_CHAINS).join(", ")}`)
-					);
-					process.exitCode = 1;
-					return;
-				}
-
-				const currentUrl = configService.getRpcUrl(chain);
-				if (!currentUrl) {
-					console.log(warn(`No custom RPC set for ${chain}. Already using default.`));
-					return;
-				}
-
-				configService.resetRpcUrl(chain);
-				console.log(success(`Reset RPC for ${chain} to default.`));
-			} else {
-				const config = configService.getConfig();
-				if (Object.keys(config.rpcUrls).length === 0) {
-					console.log(warn("No custom RPCs set. Already using defaults."));
-					return;
-				}
-
-				configService.resetAll();
-				console.log(success("All custom RPC URLs have been reset to defaults."));
-			}
-		});
+		if (opts.json) outputResult({ ok: true, changed, ...(chain ? { chain } : {}) }, opts);
+		else if (!changed) console.log(warn("No custom RPC was set. Nothing to reset."));
+		else console.log(success(`${chain ?? "Every chain"} is back on the built-in endpoints.`));
+	} catch (error) {
+		outputError(error, opts);
+	}
 }

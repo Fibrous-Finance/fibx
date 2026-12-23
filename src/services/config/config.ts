@@ -1,117 +1,73 @@
-import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
 import { paths } from "../../lib/config.js";
+import { ErrorCode, FibxError } from "../../lib/errors.js";
+import { errnoOf, readPrivateFile, writePrivateFile } from "../../lib/files.js";
 
 const configSchema = z.object({
-	rpcUrls: z.record(z.string(), z.string()).default({}), // chainName -> url
+	/** Chain name to URL. */
+	rpcUrls: z.record(z.string(), z.string()).default({}),
 });
 
 export type Config = z.infer<typeof configSchema>;
 
-function getConfigPath(): string {
-	return join(paths.config, "config.json");
-}
+const configPath = () => join(paths.config, "config.json");
 
-let cachedConfig: Config | null = null;
-let lastMtime = 0;
-
-function updateMtime(): void {
+/**
+ * Read on every use: the file is tiny, and the MCP server must notice when the
+ * CLI beside it drops an endpoint.
+ *
+ * A damaged file is an error rather than an empty config. Whoever set an RPC
+ * chose who sees their addresses, and quietly going back to the public ones
+ * undoes that.
+ */
+function load(): Config {
 	try {
-		const filePath = getConfigPath();
-		if (existsSync(filePath)) {
-			lastMtime = statSync(filePath).mtimeMs;
-		}
-	} catch {
-		// Ignore
+		return configSchema.parse(JSON.parse(readPrivateFile(configPath())));
+	} catch (error) {
+		if (errnoOf(error) === "ENOENT") return { rpcUrls: {} };
+		throw new FibxError(
+			ErrorCode.VALIDATION_ERROR,
+			`The configuration at ${configPath()} cannot be read. Fix the file, or run \`fibx config reset-rpc\` to go back to the built-in endpoints.`,
+			undefined,
+			{ cause: error }
+		);
 	}
 }
 
-export class ConfigService {
-	private static instance: ConfigService;
-
-	private constructor() {}
-
-	public static getInstance(): ConfigService {
-		if (!ConfigService.instance) {
-			ConfigService.instance = new ConfigService();
-		}
-		return ConfigService.instance;
-	}
-
-	private refreshIfChanged(): void {
-		try {
-			const filePath = getConfigPath();
-			if (!existsSync(filePath)) return;
-			const mtime = statSync(filePath).mtimeMs;
-			if (mtime > lastMtime) {
-				cachedConfig = null; // Force reload on next load()
-				lastMtime = mtime;
-			}
-		} catch {
-			// File may have been deleted between check and stat
-		}
-	}
-
-	public load(): Config {
-		this.refreshIfChanged();
-		if (cachedConfig) return cachedConfig;
-
-		const filePath = getConfigPath();
-		try {
-			if (!existsSync(filePath)) {
-				return { rpcUrls: {} };
-			}
-			const raw = readFileSync(filePath, "utf-8");
-			const result = configSchema.safeParse(JSON.parse(raw));
-			if (result.success) {
-				cachedConfig = result.data;
-				updateMtime();
-				return result.data;
-			}
-		} catch {
-			// noop
-		}
-		return { rpcUrls: {} };
-	}
-
-	public save(config: Config): void {
-		const filePath = getConfigPath();
-		try {
-			mkdirSync(dirname(filePath), { recursive: true });
-			configSchema.parse(config);
-			writeFileSync(filePath, JSON.stringify(config, null, 2), "utf-8");
-			cachedConfig = config;
-			updateMtime();
-		} catch (error) {
-			console.error("Failed to save config:", error);
-		}
-	}
-
-	public getRpcUrl(chain: string): string | undefined {
-		const config = this.load();
-		return config.rpcUrls[chain];
-	}
-
-	public setRpcUrl(chain: string, url: string): void {
-		const config = this.load();
-		config.rpcUrls[chain] = url;
-		this.save(config);
-	}
-
-	public resetRpcUrl(chain: string): void {
-		const config = this.load();
-		delete config.rpcUrls[chain];
-		this.save(config);
-	}
-
-	public resetAll(): void {
-		this.save({ rpcUrls: {} });
-	}
-
-	public getConfig(): Config {
-		return this.load();
-	}
+/** Written like the secrets beside it: an RPC URL usually carries an API key. */
+function save(config: Config): void {
+	writePrivateFile(configPath(), JSON.stringify(config, null, 2));
 }
 
-export const configService = ConfigService.getInstance();
+export const configService = {
+	getConfig: load,
+
+	getRpcUrl(chain: string): string | undefined {
+		return load().rpcUrls[chain];
+	},
+
+	setRpcUrl(chain: string, url: string): void {
+		save({ rpcUrls: { ...load().rpcUrls, [chain]: url } });
+	},
+
+	/** True when there was a custom endpoint to drop. */
+	resetRpcUrl(chain: string): boolean {
+		const { [chain]: removed, ...rpcUrls } = load().rpcUrls;
+		if (removed === undefined) return false;
+		save({ rpcUrls });
+		return true;
+	},
+
+	/** The same for every chain. */
+	resetAll(): boolean {
+		let changed = true;
+		try {
+			changed = Object.keys(load().rpcUrls).length > 0;
+		} catch {
+			// Damaged, and this is the way out of that.
+		}
+		if (changed) save({ rpcUrls: {} });
+		return changed;
+	},
+};

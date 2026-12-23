@@ -1,249 +1,148 @@
-import { describe, expect, it, vi, beforeEach, afterAll } from "vitest";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import {
-	getInternalError,
-	isValidNamespacesChainId,
-	isValidNamespacesRequest,
-} from "@walletconnect/utils";
-import { parseAbi } from "viem";
-import type * as ConfigModule from "../../lib/config.js";
-import type { Session } from "../auth/session.js";
-import { SUPPORTED_CHAINS } from "../chain/constants.js";
-import { buildOptionalNamespaces } from "./namespaces.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanUp } from "../../lib/cleanup.js";
+import { ErrorCode } from "../../lib/errors.js";
+import { explainError } from "../../lib/explain-error.js";
+import { FakeNetwork, RpcFailure } from "../../testing/network.js";
+import { FakeRelay, WALLET_HASH, type RelayOptions } from "../../testing/relay.js";
+import { FRIEND, resetMachine, WALLET } from "../../testing/wallet.js";
+import { requireSession, saveSession } from "../auth/session.js";
+import { getChainConfig } from "../chain/constants.js";
+import { encodeTransfer } from "../chain/erc20.js";
+import { createSigner, type TxRequest } from "../chain/signer.js";
+import { savePolicy } from "../policy/store.js";
+import { createPairing } from "./connect.js";
 
 /**
- * The seam neither unit test covers.
- *
- * `chain/client.test.ts` mocks `createWalletConnectProvider` away and answers
- * viem by hand, so it proves viem's half. `provider.test.ts` mocks
- * `getSignClient`, so its stub accepts any method and proves the provider's
- * half. Nothing joined them — and the defect lived exactly there: viem asks the
- * transport for `eth_chainId` before every transaction, and the session
- * negotiates only signing methods, so `signClient.request()` rejected it
- * locally and no WalletConnect transaction could ever complete.
- *
- * So this file mocks only the relay. Real viem, real `getWalletClient`, real
- * `createWalletConnectProvider`, real `buildOptionalNamespaces` — and a
- * SignClient stub that runs the same `@walletconnect/utils` validators
- * sign-client's own `isValidRequest` runs, against the most generous approval
- * this client could ever be granted. Any future addition to the methods viem
- * emits, or removal from `METHODS`, fails here.
+ * The seam between viem and the provider, which neither side's own tests cover:
+ * viem asks its transport for things a WalletConnect session does not carry,
+ * and sign-client refuses those before they reach the relay. So only the relay
+ * is replaced here, by one that runs sign-client's own validators against what
+ * FibX proposed when it paired. A method viem starts to use, or one missing
+ * from the proposal, fails here.
  */
-
-const mocks = vi.hoisted(() => ({ getSignClient: vi.fn(), getActiveSession: vi.fn() }));
-vi.mock("./client.js", () => ({ getSignClient: mocks.getSignClient }));
-vi.mock("./connect.js", () => ({ getActiveSession: mocks.getActiveSession }));
-
-/**
- * The real policy gate sits on this path — that is the point of the file, and
- * `refuses a transaction the policy blocks` below is the only end-to-end proof
- * of it. But the real gate reads the real `policy.json`, so without this the
- * suite reads the developer's own config directory and the first person to run
- * `fibx policy set base.maxValue 0` gets four failures here.
- *
- * env-paths ignores XDG_CONFIG_HOME on macOS, so an env var would not isolate
- * it; `policy/store.test.ts` mocks this module for exactly the same reason.
- * Only `paths` is replaced — every other export stays real, because this graph
- * pulls in more of the module than the policy store does.
- */
-const { configDir } = await vi.hoisted(async () => {
-	const { mkdtempSync } = await import("node:fs");
-	const { tmpdir } = await import("node:os");
-	const { join: joinPath } = await import("node:path");
-	return { configDir: mkdtempSync(joinPath(tmpdir(), "fibx-wc-integration-")) };
-});
-
-vi.mock("../../lib/config.js", async (importOriginal) => ({
-	...(await importOriginal<typeof ConfigModule>()),
-	paths: { config: configDir },
+vi.mock("@walletconnect/sign-client", () => ({
+	default: { init: (options: RelayOptions) => relay.init(options) },
 }));
 
-const { getWalletClient } = await import("../chain/client.js");
+let relay: FakeRelay;
+let network: FakeNetwork;
 
-const BASE = SUPPORTED_CHAINS.base!;
-const MONAD = SUPPORTED_CHAINS.monad!;
-const ADDRESS = "0x1111111111111111111111111111111111111111" as const;
-const HASH = "0x00000000000000000000000000000000000000000000000000000000000000ff";
+beforeEach(async () => {
+	await cleanUp();
+	resetMachine();
+	relay = new FakeRelay();
+	network = new FakeNetwork().install();
 
-const NEGOTIATED = buildOptionalNamespaces();
-
-/**
- * A best-case approval: the wallet grants every chain and every method the
- * proposal asks for. A method rejected against these namespaces is rejected
- * against every real session too, because an approval is a subset of what was
- * proposed.
- */
-const APPROVED = {
-	eip155: {
-		...NEGOTIATED.eip155,
-		accounts: NEGOTIATED.eip155.chains.map((chain) => `${chain}:${ADDRESS}`),
-	},
-};
-
-interface RelayRequest {
-	topic: string;
-	chainId: string;
-	request: { method: string; params?: unknown };
-}
-
-/**
- * Mirrors @walletconnect/sign-client@2.24.0's `isValidRequest`, which runs
- * `isValidNamespacesChainId` and `isValidNamespacesRequest` against the
- * approved session namespaces and throws locally — the relay is never reached.
- */
-function relayStub() {
-	const relayed: RelayRequest[] = [];
-	const request = vi.fn(async (args: RelayRequest) => {
-		const { chainId, request: rpc } = args;
-		if (!isValidNamespacesChainId(APPROVED, chainId)) {
-			throw new Error(
-				getInternalError("MISSING_OR_INVALID", `request() chainId: ${chainId}`).message
-			);
-		}
-		if (!isValidNamespacesRequest(APPROVED, chainId, rpc.method)) {
-			throw new Error(
-				getInternalError("MISSING_OR_INVALID", `request() method: ${rpc.method}`).message
-			);
-		}
-		relayed.push(args);
-		return HASH;
-	});
-	return { relayed, signClient: { request } };
-}
-
-function wcSession(chain = BASE): Session {
-	return {
-		walletAddress: ADDRESS,
-		createdAt: "2026-08-29T00:00:00.000Z",
+	const { topic, address } = await (await createPairing()).approval();
+	saveSession({
+		walletAddress: address,
+		createdAt: "2026-12-01T00:00:00.000Z",
 		type: "walletconnect",
-		wcTopic: `topic-${chain.id}`,
-	};
-}
-
-beforeEach(() => {
-	vi.clearAllMocks();
-	rmSync(join(configDir, "policy.json"), { force: true });
+		wcTopic: topic,
+	});
+	// Paired in one run, used in the next.
+	await cleanUp();
 });
 
-afterAll(() => rmSync(configDir, { recursive: true, force: true }));
+const NATIVE: TxRequest = { to: FRIEND, value: 5n };
 
-function writePolicy(policy: unknown): void {
-	mkdirSync(configDir, { recursive: true });
-	writeFileSync(join(configDir, "policy.json"), JSON.stringify(policy), "utf-8");
+async function send(tx: TxRequest = NATIVE, chain = "base", signal?: AbortSignal) {
+	const signer = await createSigner(requireSession(), getChainConfig(chain));
+	return signer.send(tx, { signal });
 }
 
-const AAVE_POOL_ABI = parseAbi([
-	"function supply(address asset, uint256 amount, address onBehalfOf, uint16 referralCode)",
-]);
+/** What a caller is told, through whatever viem wrapped around it. */
+const refusal = async (attempt: Promise<unknown>) =>
+	attempt.then(
+		() => null,
+		(error: unknown) => explainError(error)
+	);
 
-describe("real viem over a namespace-validating WalletConnect session", () => {
-	// swap and send both land here.
-	it("completes sendTransaction, relaying only negotiated methods", async () => {
-		const { relayed, signClient } = relayStub();
-		mocks.getSignClient.mockResolvedValue(signClient);
-		mocks.getActiveSession.mockResolvedValue({ topic: "topic-8453", namespaces: APPROVED });
+describe("a transaction signed in the user's own wallet", () => {
+	it("reaches the phone, and comes back as the hash the wallet gave it", async () => {
+		await expect(send()).resolves.toBe(WALLET_HASH);
 
-		const client = await getWalletClient(wcSession(), BASE);
-		const hash = await client.sendTransaction({
-			to: "0x2222222222222222222222222222222222222222",
-			value: 0n,
-		});
-
-		expect(hash).toBe(HASH);
-		expect(relayed.map((r) => r.request.method)).toEqual(["eth_sendTransaction"]);
-		expect(relayed[0]!.chainId).toBe("eip155:8453");
+		expect(relay.asked).toEqual([
+			{
+				topic: requireSession().wcTopic,
+				chainId: "eip155:8453",
+				request: {
+					method: "eth_sendTransaction",
+					// All of it: what the policy did not see must not get this far.
+					params: [{ from: WALLET, to: FRIEND, value: "0x5" }],
+				},
+			},
+		]);
+		// The wallet broadcasts. FibX has nothing to.
+		expect(network.sent).toEqual([]);
 	});
 
-	// AaveService's eight writes land here.
-	it("completes writeContract, relaying only negotiated methods", async () => {
-		const { relayed, signClient } = relayStub();
-		mocks.getSignClient.mockResolvedValue(signClient);
-		mocks.getActiveSession.mockResolvedValue({ topic: "topic-8453", namespaces: APPROVED });
+	it("carries a contract call whole", async () => {
+		const { address } = network.token("base", "USDC");
+		const data = encodeTransfer(FRIEND, 1_000_000n);
 
-		const client = await getWalletClient(wcSession(), BASE);
-		const hash = await client.writeContract({
-			address: "0x3333333333333333333333333333333333333333",
-			abi: AAVE_POOL_ABI,
-			functionName: "supply",
-			args: ["0x4444444444444444444444444444444444444444", 1n, ADDRESS, 0],
-			// The remote wallet assigns the nonce; managesOwnNonce() makes
-			// AaveService pass undefined here.
-			nonce: undefined,
-			chain: BASE.viemChain,
-			account: ADDRESS,
-		});
+		await send({ to: address, data });
 
-		expect(hash).toBe(HASH);
-		expect(relayed.map((r) => r.request.method)).toEqual(["eth_sendTransaction"]);
+		expect(relay.asked[0]!.request.params).toEqual([
+			expect.objectContaining({ to: address, data }),
+		]);
 	});
 
-	/**
-	 * The standing guard. It is not enough that the two flows above happen to
-	 * pass today: every method that reaches the relay must be one the session
-	 * negotiated, or `signClient.request()` rejects it before the wallet sees
-	 * it. Adding a method to `METHODS` without a wallet that implements it is a
-	 * separate problem; sending one that is NOT in `METHODS` cannot work at all.
-	 */
-	it("relays nothing outside the negotiated method set", async () => {
-		const { relayed, signClient } = relayStub();
-		mocks.getSignClient.mockResolvedValue(signClient);
-		mocks.getActiveSession.mockResolvedValue({ topic: "topic-8453", namespaces: APPROVED });
+	// A session holds several chains, and the one the wallet has open need not be
+	// the one this is for.
+	it("names the chain it is for", async () => {
+		await send(NATIVE, "monad");
 
-		const client = await getWalletClient(wcSession(), BASE);
-		await client.sendTransaction({
-			to: "0x2222222222222222222222222222222222222222",
-			value: 0n,
+		expect(relay.asked.map(({ chainId }) => chainId)).toEqual(["eip155:143"]);
+	});
+});
+
+describe("a transaction that must not reach the phone", () => {
+	it("is one the policy refuses", async () => {
+		savePolicy({ maxValue: { base: "0" } });
+
+		await expect(refusal(send())).resolves.toMatchObject({
+			code: ErrorCode.POLICY_BLOCKED,
+			details: { rule: "maxValue" },
 		});
-
-		expect(relayed.length).toBeGreaterThan(0);
-		for (const { request } of relayed) {
-			expect(NEGOTIATED.eip155.methods).toContain(request.method);
-		}
+		expect(relay.asked).toEqual([]);
 	});
 
-	/**
-	 * The chain id must come back as the chain the request is CAIP-2 scoped to.
-	 * viem compares it with the client's chain and refuses to send on a
-	 * mismatch, so an answer of "whatever chain the wallet is currently on"
-	 * would break every session holding more than one chain.
-	 */
-	it("reports the pinned chain id, not the wallet's current chain", async () => {
-		const { relayed, signClient } = relayStub();
-		mocks.getSignClient.mockResolvedValue(signClient);
-		mocks.getActiveSession.mockResolvedValue({ topic: "topic-143", namespaces: APPROVED });
-
-		const client = await getWalletClient(wcSession(MONAD), MONAD);
-		await client.sendTransaction({
-			to: "0x2222222222222222222222222222222222222222",
-			value: 0n,
+	it("is one that would fail on chain", async () => {
+		network.on("eth_estimateGas", () => {
+			throw new RpcFailure(3, "execution reverted: ERC20: transfer amount exceeds balance");
 		});
 
-		expect(relayed.map((r) => r.chainId)).toEqual(["eip155:143"]);
+		await expect(refusal(send())).resolves.toMatchObject({
+			code: ErrorCode.INSUFFICIENT_FUNDS,
+		});
+		expect(relay.asked).toEqual([]);
 	});
 
-	/**
-	 * The end-to-end proof that the signing policy sits on the real
-	 * WalletConnect path. `provider.test.ts` proves the gate is called with the
-	 * right transaction; only here does the refusal travel through real viem,
-	 * and only here is it visible that a blocked transaction never reaches the
-	 * relay — so the wallet never asks the user to approve something FibX has
-	 * already decided against.
-	 */
-	it("refuses a transaction the signing policy blocks, before the relay sees it", async () => {
-		writePolicy({ maxValue: { base: "0" } });
-		const { relayed, signClient } = relayStub();
-		mocks.getSignClient.mockResolvedValue(signClient);
-		mocks.getActiveSession.mockResolvedValue({ topic: "topic-8453", namespaces: APPROVED });
+	it("is one whose caller has gone", async () => {
+		await expect(refusal(send(NATIVE, "base", AbortSignal.abort()))).resolves.toMatchObject({
+			code: ErrorCode.CANCELLED,
+		});
+		expect(relay.asked).toEqual([]);
+	});
+});
 
-		const client = await getWalletClient(wcSession(), BASE);
+describe("what the wallet answers", () => {
+	// viem tries a second method when it takes an error for "no such method", and
+	// a person who has said no once would be asked again.
+	it("is asked for once, and a no gets through as one", async () => {
+		relay.onRequest = () => Promise.reject({ code: 4200, message: "Unsupported method" });
 
-		await expect(
-			client.sendTransaction({
-				to: "0x2222222222222222222222222222222222222222",
-				value: 1n,
-			})
-		).rejects.toThrow(/exceeds the per-transaction cap/);
-		expect(relayed).toEqual([]);
+		await expect(refusal(send())).resolves.toEqual({
+			code: ErrorCode.WALLET_REJECTED,
+			message: "Wallet rejected the request: Unsupported method",
+		});
+		expect(relay.asked).toHaveLength(1);
+	});
+
+	it("is not taken for a no when it never came", async () => {
+		relay.onRequest = () => Promise.reject(new Error("Request expired. Please try again."));
+
+		await expect(refusal(send())).resolves.toMatchObject({ code: ErrorCode.TX_UNCONFIRMED });
 	});
 });

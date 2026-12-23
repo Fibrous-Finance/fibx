@@ -25,5 +25,9 @@ export default defineConfig({
 	test: {
 		include: ["src/**/*.test.ts", "ui/src/**/*.test.{ts,tsx}"],
 		environment: "node",
+		// Gives every test file its own config directory. See the file for why
+		// no test may be trusted to do that itself.
+		setupFiles: ["src/testing/setup.ts"],
+		unstubGlobals: true,
 	},
 });

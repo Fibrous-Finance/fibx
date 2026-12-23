@@ -1,67 +1,91 @@
-import { describe, expect, it } from "vitest";
-import { listedTokenBalances } from "./balance.js";
-import type { BalanceResponse } from "../../services/fibrous/balances.js";
-import type { Token } from "../../services/fibrous/tokens.js";
+import { beforeEach, describe, expect, it } from "vitest";
+import { fibx, fibxJson } from "../../testing/cli.js";
+import { FakeNetwork } from "../../testing/network.js";
+import { importTestKey, resetMachine, WALLET } from "../../testing/wallet.js";
 
-const NATIVE = "0x0000000000000000000000000000000000000000";
-const WETH = "0x4200000000000000000000000000000000000006";
-const USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+let network: FakeNetwork;
 
-function held(address: string, amount: string): BalanceResponse {
-	return { token: { address, decimal: 18 }, balance: amount };
-}
+beforeEach(() => {
+	resetMachine();
+	importTestKey();
+	network = new FakeNetwork().install();
+});
 
-const TOKENS: Token[] = [
-	{ name: "Ethereum", symbol: "ETH", address: NATIVE, decimals: 18 },
-	{ name: "Wrapped Ether", symbol: "WETH", address: WETH, decimals: 18 },
-	{ name: "USD Coin", symbol: "USDC", address: USDC, decimals: 6 },
-];
+describe("fibx balance", () => {
+	it("shows what the wallet holds on the chain it is told", async () => {
+		network.native = 10n ** 18n;
+		network.hold("monad", "BTC.b", WALLET, 150_000_000n);
 
-describe("listedTokenBalances", () => {
-	// Fibrous reports the native coin as a zero-address token, and `balance`
-	// reads the native balance separately from the chain. Listing both printed
-	// ETH twice, with the same figure on each row.
-	it("drops the native placeholder", () => {
-		expect(listedTokenBalances([held(NATIVE, "0.0004")], TOKENS, NATIVE)).toEqual([]);
+		const { stdout } = await fibx("balance", "--chain", "monad");
+
+		expect(stdout).toContain(`Wallet: ${WALLET}`);
+		expect(stdout).toMatch(/^ {2}MON +1 +$/m);
+		expect(stdout).toMatch(/^ {2}BTC\.b +1\.5 +$/m);
+		expect(stdout).not.toContain("WMON");
 	});
 
-	// Wrapped native is a real, separately-held ERC-20; dropping it would
-	// understate the wallet.
-	it("keeps wrapped native", () => {
-		expect(listedTokenBalances([held(WETH, "1.5")], TOKENS, NATIVE)).toEqual([
-			{ symbol: "WETH", balance: "1.5" },
-		]);
+	it("says so when there is nothing", async () => {
+		network.native = 0n;
+
+		const { stdout, exitCode } = await fibx("balance");
+
+		expect(stdout).toContain("No balances found.");
+		expect(exitCode).toBe(0);
 	});
 
-	it("drops zero balances", () => {
-		expect(listedTokenBalances([held(USDC, "0")], TOKENS, NATIVE)).toEqual([]);
+	// The balances share an object with these two, and a token can be called
+	// anything.
+	it("does not let a token take the place of the wallet or the chain", async () => {
+		const dai = network.token("base", "DAI");
+		const address = "0x1111111111111111111111111111111111111111";
+		network.tokens.base.push({ ...dai, symbol: "wallet", decimals: 6, address });
+		dai.symbol = "chain";
+		network.hold("base", "wallet", WALLET, 5_000_000n);
+		network.hold("base", "chain", WALLET, 10n ** 18n);
+
+		const { data } = await fibxJson("balance");
+
+		expect(data).toEqual({ wallet: WALLET, chain: "base", ETH: "10" });
+	});
+});
+
+describe("fibx address and fibx wallets", () => {
+	it("name the wallet and how it signs", async () => {
+		await expect(fibxJson("address")).resolves.toMatchObject({ data: { address: WALLET } });
+		await expect(fibxJson("wallets")).resolves.toMatchObject({
+			data: { address: WALLET, type: "private-key" },
+		});
 	});
 
-	it("falls back to the address for a token the list does not name", () => {
-		const unlisted = "0x1111111111111111111111111111111111111111";
+	it("exit 1 without one, and say how to get one", async () => {
+		resetMachine();
 
-		expect(listedTokenBalances([held(unlisted, "2")], TOKENS, NATIVE)).toEqual([
-			{ symbol: unlisted, balance: "2" },
-		]);
+		for (const command of ["address", "wallets"]) {
+			const { stdout, stderr, exitCode } = await fibx(command);
+
+			expect(stderr).toContain("fibx auth setup");
+			expect(stdout).toBe("");
+			expect(exitCode).toBe(1);
+		}
 	});
 
-	// Addresses arrive from two sources with no shared casing convention.
-	it("matches the placeholder whatever its casing", () => {
-		expect(
-			listedTokenBalances(
-				[held("0X0000000000000000000000000000000000000000", "0.1")],
-				TOKENS,
-				NATIVE
-			)
-		).toEqual([]);
-	});
+	// An expired session still has an address to receive on.
+	it("work when the session has expired, and say that it has", async () => {
+		const payload = Buffer.from(JSON.stringify({ exp: 1 })).toString("base64url");
+		importTestKey({
+			type: "privy",
+			privateKey: undefined,
+			walletId: "wallet-1",
+			userJwt: `header.${payload}.signature`,
+		});
 
-	it("keeps the order it was given", () => {
-		const rows = listedTokenBalances([held(USDC, "10"), held(WETH, "2")], TOKENS, NATIVE);
-
-		expect(rows).toEqual([
-			{ symbol: "USDC", balance: "10" },
-			{ symbol: "WETH", balance: "2" },
-		]);
+		await expect(fibxJson("address")).resolves.toMatchObject({
+			data: { address: WALLET, walletId: "wallet-1" },
+			exitCode: 0,
+		});
+		await expect(fibxJson("wallets")).resolves.toMatchObject({
+			data: { type: "privy", expired: true },
+			exitCode: 0,
+		});
 	});
 });

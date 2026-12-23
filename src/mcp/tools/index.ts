@@ -1,33 +1,37 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { registerAuthAndConfigTools } from "./auth.js";
-import { registerWalletTools } from "./wallet.js";
-import { registerTradeTools } from "./trade.js";
+import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { registerAppTools } from "./app.js";
+import { registerAuthTools } from "./auth.js";
 import { registerDefiTools } from "./defi.js";
 import { registerPolicyTools } from "./policy.js";
-import { registerAppTools } from "./app.js";
+import { registerTradeTools } from "./trade.js";
+import { registerWalletTools } from "./wallet.js";
 
 export interface ToolCategory {
 	name: string;
 	count: number;
 }
 
-export interface ToolSummary {
-	total: number;
-	categories: ToolCategory[];
-}
-
-export function registerTools(server: McpServer): ToolSummary {
-	const categories: ToolCategory[] = [
-		{ name: "Auth & Config", count: registerAuthAndConfigTools(server) },
-		{ name: "Wallet & Portfolio", count: registerWalletTools(server) },
-		{ name: "Trading", count: registerTradeTools(server) },
-		{ name: "DeFi (Aave V3)", count: registerDefiTools(server) },
-		{ name: "Policy", count: registerPolicyTools(server) },
-		{ name: "App", count: registerAppTools(server) },
+/**
+ * Registers every tool, or only those that change nothing.
+ *
+ * Read-only is decided by each tool's own annotation, so a new tool cannot be
+ * forgotten here: one that does not say it only reads is left out.
+ */
+export function registerTools(
+	server: McpServer,
+	{ readOnly }: { readOnly: boolean }
+): ToolCategory[] {
+	const groups: [name: string, tools: RegisteredTool[]][] = [
+		["App", registerAppTools(server)],
+		["Wallet", registerWalletTools(server)],
+		["Trading", registerTradeTools(server)],
+		["Aave V3", registerDefiTools(server)],
+		["Policy", registerPolicyTools(server)],
+		["Session & RPC", registerAuthTools(server)],
 	];
-
-	return {
-		total: categories.reduce((sum, c) => sum + c.count, 0),
-		categories,
-	};
+	return groups.map(([name, tools]) => {
+		const kept = tools.filter((tool) => !readOnly || tool.annotations?.readOnlyHint === true);
+		for (const tool of tools) if (!kept.includes(tool)) tool.remove();
+		return { name, count: kept.length };
+	});
 }

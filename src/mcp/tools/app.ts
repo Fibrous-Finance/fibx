@@ -1,73 +1,147 @@
+import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
-import { handleOpenFibx, handleListTokens } from "../handlers/app.js";
-import { withErrorHandling } from "./error-handling.js";
-import { ChainEnum } from "./schemas.js";
-import { APP_URI } from "../ui.js";
+import { renderQrDataUri } from "../../services/walletconnect/qr.js";
 import { slippageSchema } from "../../lib/validation.js";
+import { byClick } from "../consent.js";
+import { handleListTokens, handleOpenFibx } from "../handlers/app.js";
+import {
+	byClickOn,
+	handleConnectWallet,
+	handleLogout,
+	type ShownWallet,
+} from "../handlers/auth.js";
+import { handleClearPolicyRule, handleSetPolicyRule } from "../handlers/policy.js";
+import { APP_URI } from "../ui.js";
+import { asTool } from "./as-tool.js";
+import { ClearRuleInput, SetRuleInput } from "./policy.js";
+import { ChainInput } from "./schemas.js";
 
-export function registerAppTools(server: McpServer): number {
-	// The ONLY tool bound to a ui:// resource. It is read-only: opening the app
-	// changes nothing; every write happens from a click inside it.
-	registerAppTool(
-		server,
-		"open_fibx",
-		{
-			title: "Open FibX",
-			// The Telegram bot and every CLI agent see this tool too, and in
-			// those hosts nobody sees an app. The description says which host
-			// it is for — but it must NOT tell the model to prefer other tools
-			// elsewhere: a model cannot tell whether its host renders UI, and
-			// the first hands-on test showed it reading "prefer get_quote" as a
-			// reason to skip the app in a host that does. The snapshot is
-			// readable JSON in every host, so the honest sentence is that one.
-			description:
-				"Open the FibX app: wallet, balances, signing policy, and a swap form with the Fibrous route. Call this FIRST for anything about the wallet, a balance, a quote, or a swap — it returns the session, balances, policy and quote in one snapshot, so get_auth_status, get_balance, get_policy and get_quote are not needed before it. It executes nothing; where the host renders MCP Apps UI the user sees the app and presses Simulate and Swap themselves. Pass from/to/amount to open it pre-filled with a quote. Supported chains: Base, HyperEVM, Monad. If the host does not render UI, the result is still a complete JSON snapshot you can read and summarise.",
-			inputSchema: {
-				chain: ChainEnum.default("base").describe("Chain to open on"),
-				from: z.string().optional().describe("Source token symbol, to pre-fill a swap"),
-				to: z.string().optional().describe("Destination token symbol, to pre-fill a swap"),
-				amount: z
-					.string()
-					.optional()
-					.describe("Amount of the source token, to pre-fill a swap"),
-				slippage: slippageSchema
-					.optional()
-					.describe("Slippage percent for the pre-filled quote"),
+export function registerAppTools(server: McpServer): RegisteredTool[] {
+	return [
+		// The only tool bound to a ui:// resource, and read-only: opening the app
+		// changes nothing, every write happens from a click inside it.
+		server.registerTool(
+			"open_fibx",
+			{
+				title: "Open FibX",
+				// Tells every host the same truth. A model cannot know whether its
+				// host draws UI, and an earlier wording that sent it elsewhere
+				// "without UI" was read as a reason to skip the app where there is.
+				description:
+					"Start here for anything about the wallet, a balance, a quote or a swap. One read-only call returns the session, the " +
+					"balances on a chain, the signing policy and, with from, to and amount, a quote. Where the host can draw it, the user " +
+					"also gets the FibX app and presses Swap themselves; the result is complete JSON either way. Executes nothing.",
+				inputSchema: {
+					chain: ChainInput,
+					from: z
+						.string()
+						.max(100)
+						.optional()
+						.describe("Token to sell, to fill in the swap form"),
+					to: z
+						.string()
+						.max(100)
+						.optional()
+						.describe("Token to buy, to fill in the swap form"),
+					amount: z
+						.string()
+						.max(100)
+						.optional()
+						.describe("Amount to sell, in whole tokens"),
+					slippage: slippageSchema.optional().describe("Slippage percent for the quote"),
+				},
+				annotations: {
+					title: "Open FibX",
+					readOnlyHint: true,
+					destructiveHint: false,
+					idempotentHint: true,
+					openWorldHint: true,
+				},
+				// The flat key is what hosts built before the spec settled read.
+				_meta: { ui: { resourceUri: APP_URI }, "ui/resourceUri": APP_URI },
 			},
-			annotations: {
-				title: "FibX App",
-				readOnlyHint: true,
-				destructiveHint: false,
-				idempotentHint: true,
-				openWorldHint: true,
+			asTool(handleOpenFibx)
+		),
+
+		server.registerTool(
+			"list_tokens",
+			{
+				title: "Supported Tokens",
+				description:
+					"The tokens FibX trades and sends on a chain: symbol, name, address, decimals and USD price where known. It is a short, " +
+					"curated list; a token that is not on it is not supported.",
+				inputSchema: { chain: ChainInput },
+				annotations: {
+					title: "Supported Tokens",
+					readOnlyHint: true,
+					destructiveHint: false,
+					idempotentHint: true,
+					openWorldHint: true,
+				},
 			},
-			_meta: { ui: { resourceUri: APP_URI } },
+			asTool(handleListTokens)
+		),
+	];
+}
+
+/** Hidden from the model by the host, as the MCP Apps spec has it. */
+const APP_ONLY = { ui: { visibility: ["app"] } };
+
+const ShownWalletInput = {
+	walletAddress: z.string().max(100).nullish().describe("The address the card shows"),
+	sessionType: z.string().max(100).nullish().describe("The session type the card shows"),
+};
+
+/**
+ * What the app's buttons call: the same actions as the tools a model has, with
+ * the click standing in for the question a model's call would raise.
+ *
+ * Registered switched off. Only a client that says it runs MCP Apps knows to
+ * keep them from its model, so nobody else is offered them.
+ */
+export function registerAppActions(server: McpServer): RegisteredTool[] {
+	const forApp = (title: string, description: string) => ({
+		title,
+		description: `${description} For the FibX app's own buttons.`,
+		annotations: {
+			title,
+			readOnlyHint: false,
+			destructiveHint: true,
+			openWorldHint: false,
 		},
-		withErrorHandling(handleOpenFibx)
-	);
-
-	// Headless: only the app's token picker calls this.
-	server.registerTool(
-		"list_tokens",
-		{
-			title: "List Tokens",
-			description:
-				"List the tokens Fibrous supports on a chain, with symbol, name, address, decimals and USD price where known.",
-			inputSchema: {
-				chain: ChainEnum.default("base").describe("Chain to list tokens for"),
+		_meta: APP_ONLY,
+	});
+	const actions = [
+		server.registerTool(
+			"app_set_policy_rule",
+			{ ...forApp("Set Policy Rule", "Sets one policy rule."), inputSchema: SetRuleInput },
+			asTool((args: { rule: string; value: string }) => handleSetPolicyRule(args, byClick))
+		),
+		server.registerTool(
+			"app_clear_policy_rule",
+			{
+				...forApp("Remove Policy Rule", "Removes one policy rule, or the policy."),
+				inputSchema: ClearRuleInput,
 			},
-			annotations: {
-				title: "Token List",
-				readOnlyHint: true,
-				destructiveHint: false,
-				idempotentHint: true,
-				openWorldHint: true,
+			asTool((args: { rule?: string; all?: true }) => handleClearPolicyRule(args, byClick))
+		),
+		server.registerTool(
+			"app_connect_wallet",
+			{
+				...forApp("Connect a Wallet", "Starts a WalletConnect pairing."),
+				inputSchema: ShownWalletInput,
 			},
-		},
-		withErrorHandling(handleListTokens)
-	);
-
-	return 2;
+			asTool(async (shown: ShownWallet) => {
+				const pairing = await handleConnectWallet(byClickOn(shown));
+				return { ...pairing, qrDataUri: await renderQrDataUri(pairing.uri) };
+			})
+		),
+		server.registerTool(
+			"app_logout",
+			{ ...forApp("Log Out", "Ends the session."), inputSchema: ShownWalletInput },
+			asTool((shown: ShownWallet) => handleLogout(byClickOn(shown)))
+		),
+	];
+	for (const action of actions) action.disable();
+	return actions;
 }

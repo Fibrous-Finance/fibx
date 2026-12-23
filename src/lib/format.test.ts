@@ -1,125 +1,167 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSpinner, formatError, outputError } from "./format.js";
+import { stripVTControlCharacters } from "node:util";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ErrorCode, FibxError } from "./errors.js";
+import {
+	createSpinner,
+	formatError,
+	formatPercent,
+	formatResult,
+	formatTable,
+	outputError,
+} from "./format.js";
 
-/**
- * The WalletConnect provider throws from inside viem's transport, and viem wraps
- * whatever it catches: TransactionExecutionError <- UnknownRpcError <- FibxError.
- * So on the signing path the typed error this codebase guarantees is never the
- * top-level one. Before formatError walked the chain, it fell through to
- * parseEvmError — which matches no WalletConnect pattern and truncates — and the
- * user saw "An unknown RPC error occurred. Details: Your wallet did n…", with the
- * chain unnamed and the instruction cut mid-word.
- */
-describe("formatError", () => {
-	it("formats a bare FibxError with its code", () => {
-		const out = formatError(
-			new FibxError(ErrorCode.WALLET_ERROR, "Wallet rejected the request")
-		);
+const plain = stripVTControlCharacters;
 
-		expect(out).toContain("[WALLET_ERROR]");
-		expect(out).toContain("Wallet rejected the request");
-	});
-
-	it("finds a FibxError one level down the cause chain", () => {
-		const inner = new FibxError(
-			ErrorCode.UNSUPPORTED_CHAIN,
-			"Your wallet did not approve monad for this session."
-		);
-
-		const out = formatError(new Error("An unknown RPC error occurred.", { cause: inner }));
-
-		expect(out).toContain("[UNSUPPORTED_CHAIN]");
-		expect(out).toContain("monad");
-	});
-
-	// The shape viem actually produces on the signing path.
-	it("finds a FibxError two levels down", () => {
-		const inner = new FibxError(
-			ErrorCode.UNSUPPORTED_CHAIN,
-			"Your wallet did not approve monad for this session."
-		);
-		const rpc = new Error("An unknown RPC error occurred.", { cause: inner });
-
-		const out = formatError(new Error("Transaction execution failed", { cause: rpc }));
-
-		expect(out).toContain("[UNSUPPORTED_CHAIN]");
-		expect(out).toContain("monad");
-	});
-
-	// Every command in the CLI formats its errors here, so the fallback matters
-	// as much as the new path.
-	it("still routes an error with no FibxError in its chain to parseEvmError", () => {
-		const out = formatError(new Error("execution reverted: bad params"));
-
-		expect(out).toContain("Transaction would fail on-chain");
-		expect(out).not.toMatch(/\[[A-Z_]+\]/);
-	});
-
-	it("terminates on a cyclic cause chain", () => {
-		const first = new Error("first");
-		const second = new Error("second", { cause: first });
-		(first as { cause?: unknown }).cause = second;
-
-		expect(() => formatError(first)).not.toThrow();
+describe("formatPercent", () => {
+	it.each([
+		[12.3, "12.30%"],
+		[0, "0.00%"],
+		// The route gave more than the spot price: nothing was lost.
+		[-0.4, "0.00%"],
+		// Nobody has a price. "0.00%" would say that somebody looked.
+		[null, "unknown"],
+	])("%s is %s", (value, shown) => {
+		expect(formatPercent(value)).toBe(shown);
 	});
 });
 
-/**
- * `--json` is for scripts, and a script reads stdout. Failures used to print
- * the human line there instead of JSON, and a piped run's spinner wrote
- * "✔ Swap confirmed" to stdout ahead of the result.
- */
-describe("--json output", () => {
-	const previousExitCode = process.exitCode;
-	afterEach(() => {
-		vi.restoreAllMocks();
-		process.exitCode = previousExitCode;
-	});
-
-	function captureStdout(run: () => void): string {
-		let out = "";
-		vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
-			out += String(chunk);
-			return true;
-		});
-		run();
-		return out;
-	}
-
-	it("prints a typed failure as JSON, even from inside viem's wrapping", () => {
-		const typed = new FibxError(ErrorCode.TX_REVERTED, "Swap reverted", { txHash: "0xh" });
-		const out = captureStdout(() =>
-			outputError(new Error("wrapped", { cause: typed }), { json: true })
+describe("formatResult", () => {
+	it("leaves out what is not known and marks yes and no", () => {
+		const lines = plain(
+			formatResult({ chain: "base", gas: undefined, ready: true, expired: false })
 		);
 
-		expect(JSON.parse(out)).toEqual({
-			error: true,
-			code: "TX_REVERTED",
-			message: "Swap reverted",
-			details: { txHash: "0xh" },
+		expect(lines).toBe(
+			["  chain         base", "  ready         ✓", "  expired       ✗"].join("\n")
+		);
+	});
+
+	it("prints base units, which JSON has no way to write", () => {
+		expect(plain(formatResult({ caps: { max: 5n } }))).toContain('{"max":"5"}');
+		expect(JSON.parse(formatResult({ caps: { max: 5n } }, { json: true }))).toEqual({
+			caps: { max: "5" },
 		});
+	});
+});
+
+describe("formatTable", () => {
+	it("lines its columns up below the widest cell", () => {
+		const table = plain(
+			formatTable(
+				["Token", "Balance"],
+				[
+					["ETH", "1"],
+					["cbBTC-long", "0.5"],
+				]
+			)
+		);
+
+		const starts = table.split("\n").map((line) => line.search(/ {2}\S+ *$/) + 2);
+		expect(new Set(starts)).toEqual(new Set([14]));
+	});
+});
+
+describe("a failure", () => {
+	const before = process.exitCode;
+	let stdout: ReturnType<typeof vi.spyOn>;
+	let stderr: ReturnType<typeof vi.spyOn>;
+
+	beforeEach(() => {
+		process.exitCode = undefined;
+		stdout = vi.spyOn(console, "log").mockImplementation(() => {});
+		stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+	});
+	afterEach(() => {
+		process.exitCode = before;
+		vi.restoreAllMocks();
+	});
+
+	it("goes to stderr for a person, with its code", () => {
+		outputError(new FibxError(ErrorCode.TX_REVERTED, "Swap reverted."), { json: false });
+
+		expect(plain(String(stderr.mock.calls[0]![0]))).toBe("✖ [TX_REVERTED] Swap reverted.");
+		expect(stdout).not.toHaveBeenCalled();
 		expect(process.exitCode).toBe(1);
 	});
 
-	it("gives an untyped failure the same shape", () => {
-		const out = captureStdout(() => outputError(new Error("boom"), { json: true }));
-
-		expect(JSON.parse(out)).toEqual({ error: true, code: "UNKNOWN_ERROR", message: "boom" });
+	it("has no code to show when nobody knows what it is", () => {
+		expect(plain(formatError(new Error("boom")))).toBe("✖ boom");
 	});
 
-	it("keeps a piped spinner's lines off stdout", () => {
-		const isTTY = process.stdout.isTTY;
-		Object.defineProperty(process.stdout, "isTTY", { value: false, configurable: true });
-		const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
-		try {
-			const out = captureStdout(() => {
-				createSpinner("x").start().succeed("Swap confirmed");
-			});
-			expect(out).toBe("");
-			expect(stderr).toHaveBeenCalledWith(expect.stringContaining("Swap confirmed"));
-		} finally {
-			Object.defineProperty(process.stdout, "isTTY", { value: isTTY, configurable: true });
-		}
+	it("goes to stdout as JSON, with what is known about it", () => {
+		const error = new FibxError(ErrorCode.TX_REVERTED, "Swap reverted.", { block: 7n });
+
+		outputError(error, { json: true });
+
+		expect(JSON.parse(String(stdout.mock.calls[0]![0]))).toEqual({
+			error: true,
+			code: "TX_REVERTED",
+			message: "Swap reverted.",
+			details: { block: "7" },
+		});
+		expect(stderr).not.toHaveBeenCalled();
+	});
+
+	// `fibx auth connect --json` prints one document per line.
+	it("fits on one line for a command that streams them", () => {
+		outputError(new Error("one"), { json: true, compact: true });
+
+		expect(String(stdout.mock.calls[0]![0])).not.toContain("\n");
+	});
+
+	it("exits 3 when the transaction may still land, wherever that was found out", () => {
+		const unknown = new FibxError(ErrorCode.TX_UNCONFIRMED, "It may still confirm.");
+
+		outputError(new Error("wrapped by viem", { cause: unknown }), { json: true });
+
+		expect(process.exitCode).toBe(3);
+	});
+});
+
+describe("a spinner in a terminal", () => {
+	const { isTTY } = process.stdout;
+	const { columns } = process.stderr;
+	afterEach(() => {
+		process.stdout.isTTY = isTTY;
+		process.stderr.columns = columns;
+	});
+
+	// ora divides by the width. With none it draws forever, in a loop that not
+	// even Ctrl-C gets into, so this looks at the spinner without starting it.
+	it.each([
+		[80, true],
+		[0, false],
+	])("moves when that is %i columns wide: %s", (width, moves) => {
+		process.stdout.isTTY = true;
+		process.stderr.columns = width;
+
+		expect("frame" in createSpinner("Working...")).toBe(moves);
+	});
+});
+
+describe("a spinner without a terminal", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	// "✔ Swap confirmed" used to come out ahead of the JSON.
+	it("writes its lines to stderr, and nothing while it spins", () => {
+		const out = vi.spyOn(console, "log").mockImplementation(() => {});
+		const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		const err = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		const spinner = createSpinner("Working...").start();
+		spinner.text = "Still working...";
+		spinner.info("Sent").start("Waiting...").warn("Slow").fail("Broken").succeed("Done");
+		spinner.stop();
+
+		expect(out).not.toHaveBeenCalled();
+		expect(write).not.toHaveBeenCalled();
+		expect(err.mock.calls.map(([line]) => plain(String(line)))).toEqual([
+			"ℹ Sent",
+			"⚠ Slow",
+			"✖ Broken",
+			"✔ Done",
+		]);
 	});
 });

@@ -3,18 +3,17 @@ import { ErrorCode, FibxError } from "./errors.js";
 import {
 	MAX_SLIPPAGE_PERCENT,
 	MIN_SLIPPAGE_PERCENT,
+	parsePercent,
 	slippageSchema,
 	validateAddress,
 	validateAmount,
 	validateSlippage,
 } from "./validation.js";
-import { parseAmount } from "./parseAmount.js";
+import { formatAmount, parseAmount } from "./parseAmount.js";
 
-// The bound exists because slippage is the floor on what a user receives and
-// nothing downstream can catch a bad one — `maxValue` in the signing policy
-// bounds native value only, so an ERC-20 swap reaches the router with
-// `value: 0n`. It lives here rather than in the MCP tool schema because the
-// CLI's `--slippage` passes through neither that schema nor the app's swap form.
+// Slippage is the floor on what a user receives. The bound lives here rather than
+// in the MCP tool schema because the CLI's `--slippage` passes through neither
+// that schema nor the app's swap form.
 describe("validateSlippage", () => {
 	it("returns an ordinary slippage unchanged", () => {
 		expect(validateSlippage(0.5)).toBe(0.5);
@@ -38,11 +37,9 @@ describe("validateSlippage", () => {
 		expect(() => validateSlippage(-1)).toThrow(FibxError);
 	});
 
-	// `fibx trade --slippage abc` reaches the command as parseFloat("abc"),
-	// which is NaN — a number by typeof, and one that would sail past a bare
-	// `> 0` comparison written the obvious way.
-	it("refuses NaN, which is what parseFloat gives the CLI for junk", () => {
-		expect(() => validateSlippage(parseFloat("abc"))).toThrow(FibxError);
+	// A number by typeof, and one that sails past a bare `<= 50`.
+	it("refuses NaN", () => {
+		expect(() => validateSlippage(Number.NaN)).toThrow(FibxError);
 	});
 
 	it("names the range in the message a caller reads", () => {
@@ -52,10 +49,8 @@ describe("validateSlippage", () => {
 	});
 });
 
-// src/mcp/tools/trade.ts builds its `slippage` field by adding a default and a
-// description to this schema. Pinning the schema here is what makes "one
-// definition of the bound" a fact rather than a comment: if this drifts, the
-// tool schema drifts with it.
+// The MCP tools take this schema and add a default and a description, so a model
+// is told of the bound before it calls.
 describe("slippageSchema", () => {
 	it("is the same bound validateSlippage enforces", () => {
 		expect(slippageSchema.safeParse(0.5).success).toBe(true);
@@ -93,13 +88,99 @@ describe("validateAmount", () => {
 	// zod 4's error.message is the issue list serialised as JSON.
 	it("throws the sentence, not zod's JSON", () => {
 		expect(() => validateAmount("abc")).toThrow(/^Amount must be/);
-		expect(() => validateAddress("0x12")).toThrow(/^Invalid EVM address$/);
+	});
+});
+
+/** `--slippage` and `--max-price-impact`. parseFloat read the first two as 1. */
+describe("parsePercent", () => {
+	it.each([
+		["0.5", 0.5],
+		["1", 1],
+		["100", 100],
+		["0", 0],
+		[".5", 0.5],
+	])("reads %s", (raw, percent) => {
+		expect(parsePercent(raw, "--slippage")).toBe(percent);
+	});
+
+	it.each([
+		"1,5",
+		"1abc",
+		" 1",
+		"1 ",
+		"",
+		"5%",
+		"-1",
+		"+1",
+		"1e1",
+		"0x1",
+		"NaN",
+		"Infinity",
+		".",
+	])("refuses %j, naming the option", (raw) => {
+		expect(() => parsePercent(raw, "--slippage")).toThrow(
+			expect.objectContaining({
+				code: ErrorCode.VALIDATION_ERROR,
+				message: expect.stringMatching(/^--slippage must be a plain number/),
+			})
+		);
+	});
+});
+
+/** Nothing sent to a wrong address comes back. EIP-55 gives a typo away. */
+describe("validateAddress", () => {
+	const ADDRESS = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+
+	it("accepts a checksum that matches", () => {
+		expect(validateAddress(ADDRESS)).toBe(ADDRESS);
+	});
+
+	// Explorers and exchanges hand out both.
+	it.each([
+		["in small letters", ADDRESS.toLowerCase()],
+		["in capitals", `0x${ADDRESS.slice(2).toUpperCase()}`],
+	])("accepts one %s, which carries no checksum", (_how, address) => {
+		expect(validateAddress(address)).toBe(ADDRESS.toLowerCase());
+	});
+
+	it.each([
+		["a digit changed", ADDRESS.replace("79C8", "79C9")],
+		["two digits swapped", ADDRESS.replace("7099", "7909")],
+		["one letter in the wrong case", ADDRESS.replace("dc3A", "dc3a")],
+	])("refuses one with %s, and says that it is mistyped", (_what, address) => {
+		expect(() => validateAddress(address)).toThrow(
+			expect.objectContaining({
+				code: ErrorCode.INVALID_ADDRESS,
+				message: expect.stringMatching(/does not match its checksum.*Copy it again/),
+			})
+		);
+	});
+
+	it.each([
+		["too short", ADDRESS.slice(0, -1)],
+		["too long", `${ADDRESS}0`],
+		["without 0x", ADDRESS.slice(2)],
+		["an ENS name", "vitalik.eth"],
+		["shortened", "0x7099...79C8"],
+		["followed by a space", `${ADDRESS} `],
+		["nothing", ""],
+	])("refuses what is not an address: %s", (_what, address) => {
+		expect(() => validateAddress(address)).toThrow(/^Invalid EVM address$/);
 	});
 });
 
 describe("parseAmount", () => {
-	it("converts to base units", () => {
-		expect(parseAmount("1.5", 6)).toBe(1_500_000n);
+	it.each([
+		["1.5", 6, 1_500_000n],
+		[".5", 6, 500_000n],
+		["1.", 6, 1_000_000n],
+		["0.000000000000000001", 18, 1n],
+		// Past what a float holds.
+		["123456789.123456789123456789", 18, 123_456_789_123_456_789_123_456_789n],
+		["7", 0, 7n],
+	])("converts %s with %i decimals exactly", (amount, decimals, units) => {
+		expect(parseAmount(amount, decimals)).toBe(units);
+		expect(parseAmount(formatAmount(units, decimals), decimals)).toBe(units);
 	});
 
 	it("refuses what it used to rewrite", () => {
