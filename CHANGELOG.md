@@ -7,6 +7,24 @@ contract.
 
 ## [Unreleased]
 
+### Changed
+
+- The MCP server runs on version 2 of the MCP SDK; version 1 gets no fixes after
+  January 2027. Clients connect as before. A tool that does not exist, or is off for
+  the client, is now a protocol error (`-32602`) and no longer a result with
+  `isError`.
+- WalletConnect, Preact and the MCP Apps SDK are current again.
+
+### Fixed
+
+- Without a policy, FibX said that nothing limits what it signs. What nothing limits
+  is how much it sends, and to whom: some transactions are refused with or without
+  one, as the README lists.
+- MCP.md named files that VS Code and Antigravity no longer use for MCP servers.
+- The README said that every impossible value ends with exit code 2. A malformed one
+  does. One that has to be looked up first, such as too many decimals for a token,
+  ends with 1.
+
 ## [0.11.0] — 2026-12-23
 
 **Upgrade from any earlier version.** In 0.10.2 and before, the RPC endpoint could
