@@ -203,10 +203,10 @@ describe("the calldata against the request", () => {
 		).not.toThrow();
 	});
 
-	// The policy measures a swap's slippage from amount_out, so one that
-	// understates it would make any floor look close.
-	it("refuses an expected output other than the quoted one", () => {
-		refuses({ calldataRoute: { amount_out: "1000000" } }, {}, /not the quoted 1786442/);
+	// The router may pay out no more than this, so the wallet would get less than
+	// it was shown. And the policy measures slippage from it: any floor looks close.
+	it("refuses an expected output below the quoted one", () => {
+		refuses({ calldataRoute: { amount_out: "1786441" } }, {}, /less than the quoted 1786442/);
 	});
 
 	it("refuses a minimum received below the quote less the slippage", () => {

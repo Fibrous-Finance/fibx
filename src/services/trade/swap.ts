@@ -24,6 +24,7 @@ import { resolveVerifiedToken, type Token } from "../fibrous/tokens.js";
 import {
 	encodeSwapCalldata,
 	getRouteAndCallData,
+	lessSlippage,
 	type RouteAndCallDataResponse,
 } from "../fibrous/route.js";
 import { DEFAULT_SLIPPAGE } from "../../lib/config.js";
@@ -340,8 +341,13 @@ async function getOffer(
 	const valuation = await valueRoute(pair, amountOut, route);
 	assertAcceptableImpact(pair, amountOut, valuation, maxPriceImpact);
 
-	const fromRoute = BigInt(calldata.route.min_received);
-	const minimum = fromRoute > agreed ? fromRoute : agreed;
+	const { amount_out, min_received } = calldata.route;
+	const minimum = highest(
+		agreed,
+		BigInt(min_received),
+		// Can be over the quote, and is what the policy measures slippage from.
+		lessSlippage(BigInt(amount_out), slippage)
+	);
 	return {
 		...valuation,
 		amountOut,
@@ -350,6 +356,8 @@ async function getOffer(
 		tx: swapTransaction(pair, calldata, minimum),
 	};
 }
+
+const highest = (...amounts: bigint[]) => amounts.reduce((a, b) => (a > b ? a : b));
 
 function swapTransaction(
 	pair: Pair,

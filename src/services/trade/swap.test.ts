@@ -229,6 +229,23 @@ describe("the floor the caller agreed to", () => {
 		expect(routeOf(network.sent[1]!).min_received).toBe(parseEther("99.5"));
 	});
 
+	// One HyperEVM route in six. The router pays up to the higher amount, so that
+	// one is signed, and the policy measures slippage from it.
+	it("follows a route that names more to the router than it quotes", async () => {
+		savePolicy({ maxSlippage: "0.5" });
+		network.onRoute = (response) => {
+			response.calldata.route.amount_out = parseEther("100.1").toString();
+			return response;
+		};
+
+		await swap();
+
+		expect(routeOf(network.sent[1]!)).toMatchObject({
+			amount_out: parseEther("100.1"),
+			min_received: parseEther("99.5995"),
+		});
+	});
+
 	it("stops the swap before anything is signed when the price fell below it", async () => {
 		network.impact = 2;
 
@@ -419,7 +436,7 @@ describe("a simulated swap", () => {
 
 	// One fee for both was held against the limit for one.
 	it("holds each transaction's fee to the limit, not their sum", async () => {
-		savePolicy({ maxFee: { base: "0.0000002" } });
+		savePolicy({ maxFee: { base: "0.0000003" } });
 		network.on("eth_simulateV1", ([request]) => {
 			const [block] = (request as { blockStateCalls: { calls: unknown[] }[] })
 				.blockStateCalls;
