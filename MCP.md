@@ -1,33 +1,10 @@
-# MCP Server
+# MCP server
 
-fibx includes a built-in [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that exposes all DeFi operations as callable tools. AI editors like **Cursor**, **Claude Desktop**, **Antigravity**, and any MCP-compatible client can connect to fibx and execute trades, transfers, and DeFi operations through natural language.
+`fibx mcp-start` serves FibX to any [Model Context Protocol](https://modelcontextprotocol.io) client over stdio: quotes and swaps through Fibrous, transfers, the portfolio and the signing policy on Base, HyperEVM and Monad, and Aave V3 on Base.
 
-In hosts that render [MCP Apps](https://modelcontextprotocol.io/docs/extensions/apps) UI — Claude Desktop today — the server also serves **the FibX app**: one `ui://` document showing the wallet, balances, the signing policy and a swap form with the Fibrous route, opened by the `open_fibx` tool and pre-filled from the conversation. The model opens it; the user presses Simulate and Swap.
+## Setup
 
-## Quick Start
-
-```bash
-npx fibx mcp-start
-```
-
-This starts an MCP server over **stdio** (standard input/output). The server speaks JSON-RPC 2.0 and is designed to be launched by an AI editor, not run manually.
-
-## How It Works
-
-1. Your AI editor spawns `npx fibx mcp-start` as a subprocess
-2. The editor communicates via **stdin/stdout** using JSON-RPC 2.0 messages
-3. Wallet-dependent tools read the local session file; public tools such as quotes, transaction status, and Aave markets do not require one
-4. Tools are executed against live blockchains — transactional tools advertise `destructiveHint: true`, which clients may use to request confirmation
-5. The server sends built-in `MCP_INSTRUCTIONS` to guide AI agents on proper tool usage, chain selection, and error handling
-6. `open_fibx` is bound to the resource `ui://fibx/app.html`. A host that renders MCP Apps shows the app inline and the tool's JSON result seeds it; a host that does not simply gets the JSON — a complete snapshot of chain, session, balances, policy and quote — and the model reads that instead
-
-> **Note:** stderr is used for logging (server banner, tool counts); stdout is reserved for JSON-RPC protocol messages.
-
-## Editor Setup
-
-### Cursor
-
-Create `.cursor/mcp.json` in your project root:
+Most clients take this configuration:
 
 ```json
 {
@@ -40,512 +17,249 @@ Create `.cursor/mcp.json` in your project root:
 }
 ```
 
-### Claude Desktop
+| Client         | Where                                                                                  |
+| -------------- | -------------------------------------------------------------------------------------- |
+| Claude Desktop | `claude_desktop_config.json` (Settings → Developer). Quit the app fully after a change |
+| Claude Code    | `claude mcp add fibx -- npx -y fibx mcp-start`                                         |
+| Cursor         | `.cursor/mcp.json` in the project, or `~/.cursor/mcp.json`                             |
+| VS Code        | `.vscode/mcp.json`, with `servers` in place of `mcpServers`                            |
+| Antigravity    | `~/.gemini/antigravity/mcp_config.json`                                                |
 
-Add to `claude_desktop_config.json`:
+Quotes, token lists, transaction status and Aave markets work at once. For the rest, choose how FibX signs by running `npx fibx auth setup` in a terminal, or let the model start a WalletConnect pairing with `connect_wallet`. The CLI and the server share one session, one policy and one history.
 
-```json
-{
-	"mcpServers": {
-		"fibx": {
-			"command": "npx",
-			"args": ["-y", "fibx", "mcp-start"]
-		}
-	}
-}
-```
+**Read-only.** Add `"--read-only"` to `args` and the server offers only the tools that change nothing.
 
-The FibX app renders inline in Claude Desktop. After changing this file, quit
-Claude Desktop fully (`Cmd+Q` on macOS) — the server process starts at launch
-and is not restarted by closing a window.
+## The app
 
-### Antigravity
+Hosts that render [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview), such as Claude Desktop, draw `open_fibx` as an app: the wallet, its balances, the signing policy and a swap form with the route, filled in from the conversation. The model opens it and the user presses the buttons. Everywhere else the same call returns its JSON.
 
-Add to `~/.gemini/antigravity/mcp_config.json`:
+The app is one document (`ui://fibx/app.html`) that loads nothing from anywhere. It asks the host for one permission, writing to the clipboard, to copy a pairing link.
 
-```json
-{
-	"mcpServers": {
-		"fibx": {
-			"command": "npx",
-			"args": ["-y", "fibx", "mcp-start"]
-		}
-	}
-}
-```
+## What keeps the money safe
 
-> **Important:** You must be authenticated before the MCP server can execute wallet
-> operations. Run `fibx auth setup` to choose a signing path, or `fibx auth connect` /
-> `fibx auth login <email>` / `fibx auth import` directly.
+- **The policy is the user's.** Every transaction goes through [the local signing policy](README.md#signing-policy), whichever tool asked for it. A model can tighten it. Loosening it, choosing an RPC endpoint and deleting an imported key are put to the user in the client's own dialog ([elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)). A client without one gets `CONFIRMATION_REQUIRED` and the command to run.
+- **The price the user saw is the price that binds.** `quote.minReceived` goes back into `swap_tokens` as `min_received`, and the swap never signs less.
+- **A bad price needs a yes.** Past 15% price impact, or without a price to judge by, `swap_tokens` fails with `PRICE_IMPACT` until `max_price_impact` says otherwise. Less than a dollar's worth goes through at any price.
+- **The wallet the user saw is the wallet that pays.** With its address as `wallet`, `swap_tokens` fails with `WALLET_ERROR` if another one signs by now.
+- **A call whose answer got lost is not paid twice.** One that is cancelled signs nothing more. The next identical call waits until it is known what became of the first, returns that, and sends nothing; its first text block says so, and the JSON is in the last one. Not every client says when it stops waiting, so this also goes for an identical call within ten minutes of one that took over 4 seconds. Whoever wants it twice calls once more. While a call is running that nobody cancelled, an identical one is refused with `TX_UNCONFIRMED`.
+- **Every tool that changes something says so** (`readOnlyHint: false`, `destructiveHint: true`), for clients that ask before running one. Keep that on.
 
-## Available Tools (19)
+The app's buttons use tools of their own (`app_set_policy_rule`, `app_clear_policy_rule`, `app_connect_wallet`, `app_logout`), because pressing one already is the user's decision. It covers what the app showed and no more: a press that would delete a key imported since is refused. They exist only for a host that declares MCP Apps, and are marked `visibility: ["app"]`, which tells it to keep them from the model.
 
-### The app (2 tools)
+What this cannot do: an agent that also has a shell can edit the policy file or run `fibx policy clear --yes`. For one of those, sign with your own wallet over WalletConnect, or keep little in the one it uses.
 
-| Tool          | Description                                                                                                                    | Auth Required |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------ | ------------- |
-| `open_fibx`   | Open the FibX app — wallet, balances, signing policy and a swap form with the Fibrous route — pre-filled from `from/to/amount` | No            |
-| `list_tokens` | List the tokens Fibrous supports on a chain, with address, decimals and USD price where known                                  | No            |
+## Tools
 
-`open_fibx` advertises `readOnlyHint: true`: it executes nothing. Simulate and
-Swap are buttons in the app, pressed by the user; the swap itself goes through
-`swap_tokens` from inside the app, under the same signing policy as any other
-caller.
+Inputs marked `?` are optional. `chain` is `base`, `hyperevm` or `monad`, `base` when left out. Tokens are named by symbol or address. Amounts are whole tokens as a decimal string: `"1.5"`. `"1,5"` and `"$100"` are refused.
 
-### Read-Only (9 tools)
-
-| Tool                 | Description                                                  | Auth Required |
-| -------------------- | ------------------------------------------------------------ | ------------- |
-| `get_quote`          | Get swap price quote, exchange rate, and route info          | No            |
-| `get_auth_status`    | Check session and Fibrous API health                         | No            |
-| `get_connect_status` | Poll a pairing started by connect_wallet                     | No            |
-| `get_balance`        | Get the native balance and non-zero listed-token balances    | Yes           |
-| `get_portfolio`      | Cross-chain portfolio with USD valuations and DeFi positions | Yes           |
-| `get_tx_status`      | Check transaction receipt and status                         | No            |
-| `get_aave_status`    | Get Aave V3 position health on Base                          | Yes           |
-| `get_aave_markets`   | List active Aave V3 reserves with APY, totals, and LTV       | No            |
-| `get_policy`         | Read the local signing policy that bounds every transaction  | No            |
-
-### Transactional (3 tools)
-
-These tools advertise `destructiveHint: true`; confirmation behavior depends on the MCP client and its configuration. All support `simulate=true` for a no-broadcast preview, with gas estimates returned only where available.
-
-Amounts are plain decimals in token units with a dot (`"1.5"`). An amount with
-a comma or a `$` is refused with `INVALID_AMOUNT`; both used to be stripped, so
-`"1,5"` meant 15.
-
-| Tool          | Description                                             | Simulate |
-| ------------- | ------------------------------------------------------- | -------- |
-| `swap_tokens` | Swap tokens via Fibrous aggregator with optimal routing | ✅       |
-| `send_tokens` | Send native or ERC-20 tokens to a recipient             | ✅       |
-| `aave_action` | Supply, borrow, repay, or withdraw on Aave V3 (Base)    | ✅       |
-
-### Session & Configuration (5 tools)
-
-These change local state rather than chain state, and all advertise
-`readOnlyHint: false`. `set_policy_rule`, `clear_policy_rule`, and `logout`
-also advertise `destructiveHint: true` — each can remove a bound that was
-protecting the wallet, or end the active session outright. The model can call
-them like any other tool: the host's confirmation prompt is the only thing
-between a model and a cleared policy.
-
-| Tool                | Description                                                                  |
-| ------------------- | ---------------------------------------------------------------------------- |
-| `connect_wallet`    | Start a WalletConnect pairing; **replaces the active session** on approval   |
-| `config_action`     | Set or view custom RPC URLs to avoid rate limits                             |
-| `set_policy_rule`   | Set one rule on the local signing policy — replaces an existing rule's value |
-| `clear_policy_rule` | Remove one policy rule, or the whole policy with `all: true`                 |
-| `logout`            | End the WalletConnect pairing and clear the local session                    |
-
-## Tool Details
+| Tool                 | What it does                                                      | Session | Changes something |
+| -------------------- | ----------------------------------------------------------------- | ------- | ----------------- |
+| `open_fibx`          | the session, balances, policy and a quote in one call, as the app | no      | no                |
+| `list_tokens`        | the tokens a chain supports                                       | no      | no                |
+| `get_quote`          | price, minimum received, price impact and route of a swap         | no      | no                |
+| `swap_tokens`        | swaps, approval included                                          | yes     | **yes**           |
+| `send_tokens`        | sends the native coin or a token                                  | yes     | **yes**           |
+| `get_tx_status`      | confirmed, reverted, pending or not found                         | no      | no                |
+| `get_balance`        | holdings on one chain                                             | yes     | no                |
+| `get_portfolio`      | holdings on every chain and in Aave, in USD                       | yes     | no                |
+| `get_activity`       | what FibX signed on this machine                                  | no      | no                |
+| `get_approvals`      | what Fibrous and Aave may still take                              | yes     | no                |
+| `revoke_approval`    | takes an approval back                                            | yes     | **yes**           |
+| `get_aave_markets`   | rates, caps and limits on Base                                    | no      | no                |
+| `get_aave_status`    | supplies, borrows and health factor                               | yes     | no                |
+| `aave_action`        | supplies, borrows, repays or withdraws                            | yes     | **yes**           |
+| `get_policy`         | the limits on what FibX signs                                     | no      | no                |
+| `set_policy_rule`    | sets one limit; a looser one is put to the user                   | no      | **yes**           |
+| `clear_policy_rule`  | removes one or all; put to the user                               | no      | **yes**           |
+| `get_auth_status`    | which wallet signs, and how                                       | no      | no                |
+| `connect_wallet`     | starts a WalletConnect pairing                                    | no      | **yes**           |
+| `get_connect_status` | how that pairing stands                                           | no      | no                |
+| `logout`             | ends the session                                                  | no      | **yes**           |
+| `config_action`      | reads or changes RPC endpoints; a new one is put to the user      | no      | **yes**           |
 
 ### open_fibx
 
-Open the FibX app. In a host that renders MCP Apps UI this is the entry point
-for anything about the wallet, a balance, a quote or a swap — the model calls
-it with whatever the conversation supplied, and the user works the app.
-
-```
+```text
 Input:  { chain?, from?, to?, amount?, slippage? }
-Output: { chain, auth, balances, policy, terms, quote, quoteError }
+Output: { asOf, chain, native: { symbol, reserve }, auth, balances, policy, terms, quote, quoteError }
 ```
 
-`auth` is the session as `get_auth_status` reports it; `balances` is `null`
-without a session or when the balances could not be fetched; `terms` echoes
-the `from/to/amount` as passed, plus `slippage` (0.5 when not given), and
-`quote` carries the Fibrous route when all three were given. A quote that
-could not be fetched sets `quoteError` rather than failing the call, so the
-app still opens.
-The app requests one host permission, `clipboardWrite`, for the Copy link
-button on the pairing screen; if the host refuses it, the button says so
-instead of failing silently.
+`auth` is `get_auth_status`, `policy` is `get_policy` and `quote` is `get_quote`. `balances` is null without a session or when they could not be read. `terms` has the pair as the token list spells it, with an empty `amount` if none was given. A quote that failed sets `quoteError: { code, message, details? }` and the call still succeeds. `native.reserve` is what to leave behind for fees when spending all of the native coin.
 
 ### list_tokens
 
-List the tokens Fibrous supports on a chain. **No authentication required.**
-Feeds the app's token picker; useful headlessly to resolve a symbol before
-`get_quote` or `swap_tokens`.
-
-```
+```text
 Input:  { chain? }
 Output: { chain, tokens: [{ symbol, name, address, decimals, price? }] }
 ```
 
 ### get_quote
 
-Get a price quote for a token swap. **No authentication required** — use this to check prices before setting up a wallet.
-
-```
+```text
 Input:  { amount, from_token, to_token, chain?, slippage? }
-Routed output: { input, output, rate, slippage, router, chain, quote }
-Wrap/unwrap output: { input, output, rate, operation, chain }
+Output: { input, output, rate, slippage, router, chain, quote }
+quote:  { fromToken, toToken, inputAmount, outputAmount, minReceived, slippage,
+          usdIn, usdOut, priceImpact, route: [{ protocol, displayName?, pool }], routerAddress, chain }
 ```
 
-`quote` carries the route in detail: `{ fromToken, toToken, inputAmount,
-outputAmount, minReceived, slippage, usdIn, usdOut, priceImpact, route,
-routerAddress, chain }`. `usdIn`, `usdOut` and `priceImpact` are `null` when a
-token has no price — never `0` — and should be shown as unknown. `priceImpact`
-is estimated from the two USD values.
-
-Direct native/wrapped-native quotes are 1:1 conversions and therefore omit
-aggregator-specific `slippage`, `router` and `quote` fields. Executing the
-conversion still requires native gas.
-
-### get_auth_status
-
-Check whether fibx has a session and the Fibrous API is reachable. `open_fibx` already returns this as its `auth` field; call it on its own when you need the session state and nothing else, or before a transactional tool you are calling yourself.
-
-```
-Input:  { chain?: "base" | "hyperevm" | "monad" }
-Output: { authenticated, walletAddress, sessionType, authType, requiresApprovalPerTransaction, chain, fibrousStatus }
-```
-
-`authenticated` means a session file is present. An expired Privy login is
-only detected when a transactional tool is called (a `simulate=true` call
-included), which then fails with `SESSION_EXPIRED`.
-
-`requiresApprovalPerTransaction` is `true` for a `walletconnect` session — the
-wallet itself prompts for every transaction, unlike `privy` (signed by the
-Privy server) and `private-key` (signed locally with the imported key), which
-never prompt.
-
-### connect_wallet
-
-Starts a WalletConnect pairing. Returns immediately — show the QR, then poll.
-
-```
-Input:  { }
-Output: { uri, qrDataUri, pairingId }
-```
-
-`qrDataUri` is a `data:image/png;base64,...` URI so it can be rendered inside
-an MCP App's sandbox without an external request.
-
-**Not read-only.** When the user approves the pairing, this writes a new session
-and discards whatever was there — a Privy login or an imported private key
-included. It advertises `readOnlyHint: false`, `destructiveHint: false`,
-`openWorldHint: true`, so a host that auto-approves read-only tools does not
-auto-approve this one.
-
-### get_connect_status
-
-Polls a pairing started by connect_wallet.
-
-```
-Input:  { pairingId: string }
-Output: { status: "pending" | "connected" | "failed" | "unknown", address?, error? }
-```
-
-### get_balance
-
-Fetch the native balance (always included, even when zero) plus the non-zero
-balances of the tokens Fibrous lists for the chain.
-
-```
-Input:  { chain?: "base" | "hyperevm" | "monad" }
-Output: { wallet, chain, balances: { "ETH": "0.5", "USDC": "100.0", ... } }
-```
-
-### get_portfolio
-
-Get a consolidated portfolio across all chains: holdings of the tokens Fibrous lists, valued in USD with prices from Fibrous's token list (cached for up to 24 hours; a token with no price counts as $0), plus DeFi positions. A chain that fails to load is left out.
-
-```
-Input:  {}
-Output: {
-  wallet, totalUsd,
-  chains: [{ chain, totalUsd, assets: [{ symbol, balance, price, usdValue }] }],
-  defi: [{ protocol, chain, collateralUsd, debtUsd, healthFactor, netUsd }]
-}
-```
-
-**Example prompt:** "Show me my portfolio" or "What's my total net worth across all chains?"
+`priceImpact` is the percentage of value lost, from spot prices. It and the USD values are null when a price is missing: unknown, not zero. A wrap or unwrap is 1:1 and returns `{ input, output, rate, operation, chain }`.
 
 ### swap_tokens
 
-Execute a token swap through Fibrous. Handles approvals and routing automatically, and supports an explicit no-broadcast preview.
-
+```text
+Input:   { amount, from_token, to_token, chain?, slippage?, min_received?, max_price_impact?, wallet?, simulate? }
+Sent:    { txHash, operation, amountIn, amountOut, minReceived, tokenIn, tokenOut, router, chain, explorer? }
+Preview: { success, mode, operation, amountIn, amountOut, minReceived, tokenIn, tokenOut, router, chain,
+           requiresApproval, priceImpact, simulated?, estimatedGas?, estimatedFee? }
 ```
-Input:  { amount, from_token, to_token, chain?, slippage?, simulate? }
-Execution output: { txHash, amountIn, amountOut, tokenIn, tokenOut, router, chain, explorer? }
-Preview output:   { success, mode, amountIn, amountOut?, tokenIn, tokenOut, router?, chain, operation?, estimatedGas?, requiresApproval? }
-```
 
-`estimatedGas` is gas units (a decimal string), not a fee. An ERC-20 preview
-with insufficient allowance reports
-`requiresApproval: true` without broadcasting an approval; in that case it
-does not claim a swap gas estimate. A wrap/unwrap preview returns `operation:
-"wrap"` or `"unwrap"` and an `estimatedGas`, with no `amountOut` or `router`; a
-failed estimate is reported as `Simulation failed: …`. A swap from a token to
-itself is refused. Before a swap is signed, the route Fibrous returns is
-checked: pinned router, and the requested tokens, amount, destination and a
-minimum received no lower than the quote less the slippage; a response that
-fails is refused with `ROUTE_REJECTED`. The tool returns the hash as soon as the
-swap is sent — poll `get_tx_status` for the outcome.
+`slippage` is a percentage from 0.01 to 50, 0.5 by default. `min_received` is a floor in units of `to_token`. The route is checked against the request before anything is signed; one that does not match is refused with `ROUTE_REJECTED`. The hash comes back once the swap is sent, so ask `get_tx_status` how it went.
 
-**Example prompt:** "Swap 0.1 ETH to USDC on Base" or "Simulate swapping 100 USDC to DAI"
+An approval, if one is needed, is sent only after the balance, the policy and the price allow the swap, and is waited for. An error then has `details.approval: { txHash?, status }`: `confirmed` when only the swap failed, and `unknown`, `reverted` or `replaced` when the approval itself did, with the swap not signed.
+
+`estimatedGas` is in gas units and `estimatedFee` in the native coin (`"0.000004 ETH"`). When the swap needs an approval first and no endpoint can run the two together, as on Monad's public ones, both are missing and `simulated` is `"approval only"`: the balance, the price and the policy were checked, and the swap itself was not run.
 
 ### send_tokens
 
-Transfer native or ERC-20 tokens, with an optional no-broadcast preview.
-
-```
-Input:  { amount, recipient, token?, chain?, simulate? }
-Execution output: { txHash, amount, token, recipient, chain, explorer? }
-Preview output:   { success, mode, amount, token, recipient, chain, estimatedGas? }
+```text
+Input:   { amount, recipient, token?, chain?, simulate? }
+Sent:    { txHash, amount, token, recipient, chain, explorer? }
+Preview: { success, mode, amount, token, recipient, chain, estimatedGas?, estimatedFee? }
 ```
 
-`estimatedGas` is gas units (a decimal string), not a fee. Native-token
-previews include it. ERC-20 previews validate the contract call but currently
-do not return a gas estimate.
-
-**Example prompt:** "Send 50 USDC to 0x1234..." or "Simulate sending 0.1 ETH to 0x..."
+Without `token`, the native coin. `recipient` is a full address: names are not resolved, and one whose checksum does not match is refused, as are the zero address, the token's own contract and the Fibrous router.
 
 ### get_tx_status
 
-Look up a transaction receipt by hash.
-
-```
+```text
 Input:  { hash, chain? }
-Output: { hash, status, blockNumber, from, to, gasUsed, chain }
+Output: { hash, status, chain, blockNumber?, gasUsed?, from?, to?, explorer? }
 ```
 
-### get_aave_status
+`status` is `confirmed`, `reverted`, `pending` or `not_found`, and none of them is an error. A transaction that FibX signed in the last two minutes is `pending` until it is in a block, also where the nodes do not show it yet.
 
-Get Aave V3 account health on Base.
+### get_balance, get_portfolio
 
-```
-Input:  {}
-Output: { wallet, healthFactor, totalCollateralUSD, totalDebtUSD, availableBorrowsUSD }
-```
-
-### get_aave_markets
-
-List the active Aave V3 reserves on Base with supply and borrow APY, total supplied and borrowed (in token units, not USD; borrowed is variable debt), LTV, and whether the reserve is frozen. Inactive reserves are left out. No wallet required.
-
-```
-Input:  {}
-Output: {
-  chain, marketCount,
-  markets: [{ symbol, supplyAPY, borrowAPY, totalSupply, totalBorrow, ltv, isFrozen }]
-}
+```text
+get_balance   { chain? }  →  { wallet, chain, native: { symbol, reserve }, balances: { "ETH": "0.5", … } }
+get_portfolio { }         →  { wallet, totalUsd, incomplete?,
+                               chains: [{ chain, totalUsd, assets: [{ symbol, balance, price, usdValue }] }],
+                               defi: [{ protocol, chain, suppliedUsd, collateralUsd, debtUsd, netUsd, healthFactor, supplies, borrows }] }
 ```
 
-**Example prompt:** "What are the current Aave lending rates?" or "Show me Aave markets"
+`balances` is by symbol. A token that shares its symbol with another, or with the native coin, is under its address.
 
-### aave_action
+In the portfolio, `price` and `usdValue` are null for a token nobody has a price for. `incomplete: [{ source, reason }]` names a chain, or Aave, that could not be read or has such tokens; the total is too low then.
 
-Execute an Aave V3 operation. ETH supply/repay can auto-wrap and ETH withdraw
-can auto-unwrap; borrowing the ETH market returns WETH. Use `"max"` only for
-full repay/withdraw.
+### get_activity
 
-```
-Input:  { action: "supply" | "borrow" | "repay" | "withdraw", amount, token, simulate? }
-Execution output: { action, amount, token, txHash?, status?, chain, explorer? }
-Preview output:   { success, mode, action, amount, token, chain, note }
+```text
+Input:  { limit?, chain? }
+Output: { count, transactions: [{ at, chain, action, amount?, token?, recipient?, txHash?, explorer? }] }
 ```
 
-The preview validates the amount, resolves the token, and describes the
-requested operation. It does not run an on-chain simulation or gas estimate.
+Every transaction signed on this machine, newest first, by the CLI and by any agent. It records signatures, not outcomes. An entry without a hash was handed over for signing, and no answer is known: it may still be waiting in the user's wallet.
 
-`txHash` is absent, and `status` present, only when no transaction was needed:
-`status` is then the sentence "No transaction sent — debt was already
-cleared", not a transaction status.
+### get_approvals, revoke_approval
 
-`aave_action` waits for each transaction's receipt, as it always has, and now
-reads it: a reverted transaction comes back as `TX_REVERTED` with the hash in
-`details`, where it used to be returned as an ordinary `txHash`.
-
-**Example prompt:** "Supply 0.5 ETH to Aave" or "Repay max USDC on Aave"
-
-### config_action
-
-Manage custom RPC URLs. Useful when encountering rate limits on public endpoints.
-
-```
-Input:  { action: "set-rpc" | "get-rpc" | "reset-rpc" | "list", chain?, url? }
-Output: { action, chain?, url?, rpcUrls? }
+```text
+get_approvals   { chain? }                              →  { wallet, chain, approvals: [{ token, amount, spender, spenderAddress }], unread? }
+revoke_approval { token, spender?, chain?, simulate? }  →  { success, token, chain, revoked: [{ spender, spenderAddress, allowance, txHash?, explorer? }],
+                                                             message?, mode?, estimatedGas?, estimatedFee? }
 ```
 
-**Example prompt:** "I'm getting rate limited on Base, set a custom RPC" or "Reset all RPCs to default"
+Covers the contracts FibX approves, the Fibrous router and the Aave pool, for listed tokens. `spender` revokes any other contract you name. With nothing to revoke, `message` says so.
 
-### get_policy
+### Aave V3
 
-Read the local signing policy without changing it. **No authentication required.**
-
-```
-Input:  {}
-Output: { state: "active" | "absent" | "unreadable", rules?, path, message? }
-```
-
-`absent` means no policy is set — nothing limits what this wallet will sign.
-`unreadable` means a policy file exists but could not be parsed, which refuses
-every transaction until it is fixed or removed; it is deliberately kept
-distinct from `absent`, which permits everything.
-
-**Example prompt:** "What's my current signing policy?" or "Is anything limiting what fibx can sign?"
-
-### set_policy_rule
-
-Set one rule on the local signing policy — `expiry`, `allowedChains`,
-`<chain>.maxValue`, or `<chain>.allowedDestinations`. Lists are
-comma-separated.
-
-```
-Input:  { rule, value }
-Output: { ok, rule, value, rules }
+```text
+get_aave_markets { }  →  { chain, marketCount, markets: [{ symbol, address, supplyAPY, borrowAPY, borrowingEnabled, isFrozen, isPaused,
+                           totalSupply, totalBorrow, availableLiquidity, supplyCap, borrowCap, ltv, liquidationThreshold }] }
+get_aave_status  { }  →  { wallet, chain, healthFactor, suppliedUSD, totalCollateralUSD, totalDebtUSD, netUSD, availableBorrowsUSD,
+                           ltv, liquidationThreshold, supplies: [{ symbol, amount, usd, usedAsCollateral }], borrows: [{ symbol, amount, usd }] }
+aave_action      { action, amount, token, chain?, accept_risk?, simulate? }
+            Sent:     { status, txHash, action, amount, token, chain, healthFactorBefore, healthFactorAfter,
+                        steps: [{ step, hash }], wrapped?, unwrapped?, warning?, note?, explorer? }
+            Preview:  { success, mode, action, amount, token, chain, healthFactorBefore, healthFactorAfter,
+                        steps: [{ step }], wrapped?, unwrapped?, warning?, estimatedGas?, estimatedFee? }
 ```
 
-**Not additive.** Setting a rule that already exists _replaces_ its value —
-a lower `maxValue` can be widened back to a higher one just as easily as it
-was tightened — so this advertises `destructiveHint: true`, matching
-`clear_policy_rule`'s annotation for the same consequence: a cap that stops
-binding. `maxValue` bounds only the native value of a transaction; an ERC-20
-transfer carries `value: 0`, so the cap never sees a token amount.
+`action` is `supply`, `borrow`, `repay` or `withdraw`; `amount` may be `"max"` for the last two. `chain` can only be `base`. All of an action's transactions are run together on the current block before the first one is signed, and a preview returns what that showed. `aave_action` waits for each to confirm. If a later one fails, `details.completed` lists the ones that already went through.
 
-`allowedDestinations` limits which addresses a transaction may be sent to. The
-policy sees a transaction's `to` address, and a token transfer's `to` is the
-token's contract, not the recipient — so this rule cannot limit who receives
-tokens. A token whose contract is on the list can be sent to anyone; a token
-whose contract is not on it cannot be moved at all. Swaps, approvals and Aave
-calls are sent to a router, pool or token contract, which must be listed too,
-or they are refused.
+A borrow or withdrawal that would leave the health factor under 1.1 fails with `HEALTH_FACTOR` unless `accept_risk` is true. `healthFactor` is null without debt.
 
-**Example prompt:** "Cap Base transactions at 0.05 ETH" or "On Base, only allow transactions to my own address and the Fibrous router" (that list refuses every token transfer and approval, since neither goes to a listed address)
+### Policy
 
-### clear_policy_rule
-
-Remove one rule from the local signing policy, or remove the whole policy.
-
-```
-Input:  { rule: string } | { all: true }
-Output: { ok, changed, rule?, rules?, message? }
+```text
+get_policy        { }                         →  { state, path, rules?, lines?: [{ rule, values, used? }], message? }
+set_policy_rule   { rule, value }             →  { ok, rule, value, rules, lines }
+clear_policy_rule { rule } or { all: true }   →  { ok, changed, rule?, rules?, lines?, message? }
 ```
 
-The two call shapes are deliberately distinct and mutually exclusive — a call
-naming neither `rule` nor `all`, or both, is rejected rather than guessed at.
-Removing the whole policy (`{ all: true }`) leaves nothing limiting what this
-wallet will sign, which is why it needs the more deliberate shape rather than
-an omitted argument reading as consent.
+`state` is `active`, `absent` (nothing is limited) or `unreadable` (the file is damaged, and nothing is signed). The rules are listed [in the README](README.md#signing-policy). `used` is what the last 24 hours took of a daily one.
 
-**Example prompt:** "Remove the expiry on my policy" or "Clear my whole signing policy"
+### Session and endpoints
 
-### logout
-
-End the active session: release any WalletConnect pairing, then clear the
-local session file.
-
-```
-Input:  {}
-Output: { ok, message }
+```text
+get_auth_status    { chain? }                →  { authenticated, sessionExpired, walletAddress, sessionType, authType,
+                                                 requiresApprovalPerTransaction, chain, fibrousStatus }
+connect_wallet     { }                       →  { uri, pairingId } and the QR code as an image
+get_connect_status { pairingId }             →  { status: "pending" | "connected" | "failed" | "unknown", address?, error? }
+logout             { }                       →  { ok, message }
+config_action      { action, chain?, url? }  →  { action, chain?, url?, custom?, rpcUrls? }
 ```
 
-The local session is cleared even if releasing the WalletConnect pairing
-fails — a teardown problem is reported, but it never leaves the caller logged
-in. Authentication must be set up again afterward via `fibx auth setup` or
-one of the three signing paths directly.
+`connect_wallet` returns at once; poll `get_connect_status` while the user scans. The pairing replaces the session once their wallet accepts. RPC URLs are shown up to their host, because the rest is often an API key.
 
-**Example prompt:** "Log me out" or "End my session"
+## Errors
 
-## Safety
-
-Tools that move value advertise `destructiveHint: true`. MCP clients may use
-that hint to request confirmation, but behavior depends on the client and its
-configuration:
-
-- **Preview first.** Every transactional tool accepts `simulate=true` for a
-  no-broadcast preview. Gas estimates are included only on paths that can
-  calculate them safely.
-- **Limits sit below the model.** The default Privy wallet policy allowlists
-  configured chains, caps each transaction's native-token `value`, and denies
-  key export. `fibx-server` also validates transaction shape. Server credentials
-  and custom policy configuration remain part of the trust boundary.
-- **A local policy bounds all three signing paths.** `fibx policy` writes a file
-  on the user's machine that is evaluated before every transaction is signed —
-  local key, Privy, or WalletConnect alike — so it applies on this surface,
-  where a misbehaving model is the threat it exists for — as long as the host
-  asks before running `set_policy_rule` or `clear_policy_rule`, because a model
-  can call those too. It bounds the native
-  value per transaction (`maxValue`), which chains may be used
-  (`allowedChains`), which addresses a transaction may be sent to
-  (`allowedDestinations`), and for how long the whole policy stands
-  (`expiry`). A refusal comes back as `POLICY_BLOCKED` with the rule and the
-  limit named. Three honest limits: it does not bound token amounts — an
-  ERC-20 transfer carries `value: 0`; it does not bound who receives tokens —
-  a token transfer is sent to the token's contract, so `allowedDestinations`
-  sees the contract, not the recipient; and it is a local file, so it is worth
-  nothing against something that can already write to the user's disk.
-- **Read-only tools need no wallet.** `get_quote`, `get_tx_status`,
-  `get_aave_markets`, `list_tokens` and `open_fibx` work with no session at
-  all, so an agent can explore prices and rates before any wallet exists.
-- **The app executes nothing on its own.** `open_fibx` renders; a swap leaves
-  the app only when the user presses Swap, after Simulate, and it still passes
-  through the local signing policy. The model never gets to press the button.
-
-## Error Handling
-
-Tool errors come back as a normal tool result — `isError` is not set — whose
-JSON body is:
+A failed call is a tool result with `isError: true` and this body:
 
 ```json
 {
 	"success": false,
-	"error": "Not authenticated. Run `fibx auth setup` to choose a signing path, or `fibx auth connect` / `fibx auth login <email>` / `fibx auth import` directly.",
-	"code": "NOT_AUTHENTICATED",
-	"rawMessage": "Not authenticated. Run `fibx auth setup` to choose a signing path, or `fibx auth connect` / `fibx auth login <email>` / `fibx auth import` directly."
+	"error": "The price moved: this swap now gives 98 DAI, below the 99.5 agreed to. Get a new quote.",
+	"code": "PRICE_MOVED",
+	"details": { "amountOut": "98", "minReceived": "99.5" }
 }
 ```
 
-`details` is added when there are any. Check `success === false`. The MCP SDK
-sets `isError: true` only for failures it raises itself, such as invalid
-input.
+`rawMessage` is added when the error came from the chain or a library. Some calls take more than one transaction. When a later one fails, `details` has the ones that went out: `approval` for a swap, `completed` for `aave_action`, `sent` for `revoke_approval`. The codes worth handling:
 
-That example is what a transactional tool returns without a session. The
-read tools that need one (`get_balance`, `get_portfolio`, `get_aave_status`)
-instead return "No active session. …" with code `UNKNOWN_ERROR`.
+| Code                                                                         | Meaning                                                                                           |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `TX_UNCONFIRMED`                                                             | **Sent, outcome unknown.** `details.txHash` when there is one. Look it up; do not repeat the call |
+| `TX_REVERTED`, `TX_REPLACED`                                                 | It landed and failed, or the user replaced it from the wallet                                     |
+| `POLICY_BLOCKED`                                                             | The user's own limit. `details.rule` names it                                                     |
+| `CONFIRMATION_REQUIRED`                                                      | The user declined, or has to do this in a terminal: `details.command`                             |
+| `PRICE_MOVED`, `PRICE_IMPACT`                                                | Quote again; or the price is bad and needs the user's agreement                                   |
+| `HEALTH_FACTOR`                                                              | It would leave the Aave position close to liquidation                                             |
+| `INSUFFICIENT_FUNDS`, `SIMULATION_FAILED`                                    | It would fail on chain, so it was not sent                                                        |
+| `WALLET_ERROR`                                                               | The wallet cannot sign this, or is not the one in `wallet`                                        |
+| `WALLET_REJECTED`                                                            | Declined on the user's phone                                                                      |
+| `CANCELLED`                                                                  | The client gave up before the signature                                                           |
+| `NOT_AUTHENTICATED`, `SESSION_EXPIRED`                                       | The user has to sign in                                                                           |
+| `TOKEN_NOT_SUPPORTED`, `TOKEN_AMBIGUOUS`, `ROUTE_NOT_FOUND`                  | Not on the list, several of that name, or no way to trade the pair                                |
+| `INVALID_AMOUNT`, `INVALID_ADDRESS`, `VALIDATION_ERROR`, `UNSUPPORTED_CHAIN` | The call itself is wrong                                                                          |
+| `RPC_ERROR`, `FIBROUS_ERROR`, `PRIVY_ERROR`                                  | A service did not answer, or refused. The transaction that failed was not sent                    |
 
-`code` is read from the typed error anywhere in the `cause` chain, so a refusal
-raised inside a transport — a `POLICY_BLOCKED` from the signing policy, say —
-arrives with its own code and message rather than as `UNKNOWN_ERROR`.
+Tools that sign send progress notifications to a client that asks for them, at every step and every 10 seconds while someone is looking for their phone.
 
-EVM-specific errors (reverts, gas estimation failures) are parsed and human-readable via the `parseEvmError` utility.
+## Environment
 
-## Supported Chains
+| Variable              | What for                                                                                                                 |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `FIBX_SESSION_SECRET` | encrypts an imported key instead of the key file: 64 hex characters, or a passphrase                                     |
+| `FIBX_WC_PROJECT_ID`  | your own WalletConnect project ([dashboard.reown.com](https://dashboard.reown.com)), if the shared one runs out of quota |
+| `FIBX_API_URL`        | your own [fibx-server](https://github.com/Fibrous-Finance/fibx-server), for a Privy wallet                               |
 
-| Chain    | Native Token | Fibrous Network |
-| -------- | ------------ | --------------- |
-| Base     | ETH          | base            |
-| HyperEVM | HYPE         | hyperevm        |
-| Monad    | MON          | monad           |
+## When something is wrong
 
-## Environment Variables
+`npx fibx doctor` checks the version, the files, the session, the policy and every endpoint.
 
-| Variable              | Description                                                                                            | Required |
-| --------------------- | ------------------------------------------------------------------------------------------------------ | -------- |
-| `FIBX_API_URL`        | fibx-server URL for Privy (`auth login`); a hosted instance is used when unset                         | No       |
-| `FIBX_SESSION_SECRET` | Secret used to encrypt the imported private key in the session file (64 hex characters, or any string) | No       |
-| `FIBX_WC_PROJECT_ID`  | WalletConnect Cloud project id for `connect_wallet` — see below                                        | No       |
-
-A shared WalletConnect project id ships in the published bundle, so
-`connect_wallet` works with no setup. It is public by necessity — a CLI has no
-origin to allowlist — so its only real exposure is quota consumed by third
-parties. If pairing starts failing on quota, create a free project at
-[cloud.reown.com](https://cloud.reown.com) and set `FIBX_WC_PROJECT_ID` to your
-own id.
-
-fibx-server is only used for Privy (`auth login`); FibX uses a hosted
-instance by default, and `FIBX_API_URL` points it at your own.
-`connect_wallet` and imported keys do not use it.
-
-## Troubleshooting
-
-| Problem                    | Solution                                                                                    |
-| -------------------------- | ------------------------------------------------------------------------------------------- |
-| Server won't start         | Ensure Node.js 20.17+, 22.13+ or 24+ is installed and `npx fibx --version` works            |
-| "Not authenticated" errors | Run `fibx auth setup` (or `auth connect` / `auth login` / `auth import`) first              |
-| Wallet operations fail     | For a Privy wallet with `FIBX_API_URL` set, check that fibx-server is reachable at that URL |
-| Rate limit errors          | Use `config_action` tool to set a custom RPC URL                                            |
-| Editor can't connect       | Verify the MCP config JSON syntax and restart the editor                                    |
-| Stale tool responses       | Config changes are auto-detected via hot-reload — no restart needed                         |
-| The app does not appear    | The host does not render MCP Apps; the model gets `open_fibx`'s JSON instead                |
-| The app is out of date     | Quit the host fully (`Cmd+Q`) — the server process only starts at app launch                |
+| Problem                            | Try                                                                                  |
+| ---------------------------------- | ------------------------------------------------------------------------------------ |
+| The server does not start          | Node.js 20.17+, 22.13+ or 24+, and `npx -y fibx --version`                           |
+| The app does not appear, or is old | The host does not render MCP Apps; or quit it fully, since the server starts with it |
+| Rate limits                        | `npx fibx config set-rpc <chain> <url>` in a terminal, with an endpoint of your own  |
+| A pairing never connects           | The chain has to be in the wallet already. Check `FIBX_WC_PROJECT_ID` if you set one |

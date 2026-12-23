@@ -17,11 +17,10 @@ of three paths, and they are peers rather than a default plus fallbacks:
 | Imported key (`auth import`)   | `session.json`, AES-256-GCM | none — runs unattended            | **the local policy alone**                        |
 
 `fibx auth setup` presents the choice. The **local signing policy** — a
-user-owned JSON file with a per-chain native cap, an allowed-chain list, an
-allowed-destination list and an expiry — is enforced in front of all three, in
-two places: a viem `LocalAccount` wrapper (`withPolicy`) for the key and Privy
-paths, and the WalletConnect EIP-1193 provider before the request reaches the
-relay.
+user-owned JSON file of limits — is enforced in front of all three, by one
+function (`signWithinPolicy`, `src/services/policy/enforce.ts`) that both ways of
+signing go through: `services/chain/signer.ts` for the key and Privy paths, and
+the WalletConnect provider before the request reaches the relay.
 
 The product argument is that this file is **the user's, on the user's machine**.
 Anything that would move it server-side takes the argument with it.
@@ -36,6 +35,9 @@ Anything that would move it server-side takes the argument with it.
 - **Style:** tabs for indentation, double quotes, semicolons. Prettier and
   ESLint are the arbiters; run them.
 - **Tests are vitest**, colocated as `<name>.test.ts` beside the source.
+- **Errors a user can meet are `FibxError` with a code** from `src/lib/errors.ts`,
+  and `explainError` (`src/lib/explain-error.ts`) is the one place that puts
+  everybody else's into words. The CLI and the MCP tools print the same.
 - **`package.json` and `server.json` versions move together.** The MCP registry
   rejects a publish whose manifest version does not match the npm package.
 - **Node floor is the bundle's.** `engines.node` is
@@ -48,62 +50,91 @@ Anything that would move it server-side takes the argument with it.
 ## Commands
 
 ```bash
-pnpm test          # vitest run
-pnpm build         # vite (the FibX app widget, ui/) then tsup
+pnpm test          # typecheck and build the widget, then vitest
+pnpm build         # the widget (vite), the bundle (tsup), then scripts/check-bundle.mjs
+pnpm dev <command> # the CLI from src/; mcp-start serves the last build:ui
 pnpm build:ui      # the widget alone — the dev host serves this build
 pnpm dev:ui        # the widget in a local host, against fixtures
 pnpm dev:ui:bridge # the same host against the REAL server — a Swap there is a real swap
-pnpm typecheck     # tsc --noEmit
-pnpm lint          # eslint src/
+pnpm typecheck     # tsc --noEmit, for src/ and ui/
+pnpm lint          # eslint .
 pnpm format:check  # prettier --check .
 ```
 
-Run `tsc --noEmit` before believing a change is done. It has caught phantom
+Run the type check before believing a change is done. It has caught phantom
 dependencies on this repo that vitest passed straight through — esbuild elides
-`import type`, so a package missing from `package.json` only surfaces in the
-type check.
+`import type`, so a package missing from `package.json` only surfaces there.
 
 CI (`.github/workflows/ci.yml`) runs those checks and the build on Node 22.13.0
-and the current LTS, then starts the built bundle with `scripts/smoke.mjs` —
-`--version` and an MCP `initialize` + `tools/list` — on the lowest release of
-every supported Node line. A bundle that builds can still crash on start.
+and the current LTS, then runs `scripts/smoke.mjs` — one of each kind of command,
+and the MCP server — on the lowest supported release of every Node line from 20 on.
+A bundle that builds can still crash on start.
+
+## How a transaction is signed
+
+`createSigner(session, chain).send(tx)` is the only way FibX signs or sends,
+whichever path it is on. The design and the reasons are in
+`docs/superpowers/specs/2026-12-23-signing-hardening-design.md`. What has to
+stay true:
+
+- **The chain id, the nonce and the recipient are ours.** Never hand a
+  transaction to viem's `prepareTransactionRequest`: it asks the RPC to fill it
+  in, and through 2.47 signed the chain id that came back.
+- **The hash exists before the broadcast.** After it, an error that is not a
+  node's refusal is `TX_UNCONFIRMED` and carries the hash. "Failed, retry" there
+  pays twice. A refusal is known by its words (`refusesTransaction` in `rpc.ts`),
+  never by its code: gateways report their own timeouts under the same ones.
+- **The policy check and the record in `activity.jsonl` happen under one lock.**
+  The CLI and the MCP server run at once and share the 24-hour limits. What was
+  signed counts for good: a node's refusal is not a reason to give it back, since
+  that node holds the signed bytes.
+- **`previewTransactions` asks the policy too**, so a simulation does not promise
+  what signing will refuse.
 
 ## Landmines
 
-**Never let a test touch the real config directory.** `policyPath()` and
-`sessionPath()` resolve to the actual `~/Library/Preferences/fibx-nodejs`, which
-holds the live session, the encrypted private key and the WalletConnect pairing.
-**`env-paths` ignores `XDG_CONFIG_HOME` on macOS**, so environment variables
-isolate nothing — mock `../../lib/config.js`, the way
-`src/services/policy/store.test.ts` does. A test that would have deleted the
-developer's session was caught before it ran; a shipped integration test was
-later found reading their real `policy.json`.
+**The real config directory holds a live wallet**
+(`~/Library/Preferences/fibx-nodejs`): the session, the encrypted private key and
+the WalletConnect pairing. `src/testing/setup.ts` replaces `env-paths` before
+every test file, so a test gets a directory of its own without asking; do not
+remove it from `vitest.config.ts`. It does not reach a process you start, and
+neither variable is enough alone: `env-paths` ignores `XDG_CONFIG_HOME` on macOS
+and prefers it to `HOME` on Linux. So anything run by hand or spawned gets an
+environment built from nothing: `env -i PATH="$PATH" HOME="$(mktemp -d)" node …`.
+`pnpm dev` without that uses the real wallet.
+
+**Tests run the real code against `FakeNetwork`** (`src/testing/network.ts`), an
+in-memory chain and Fibrous API behind `fetch`. `network.sent` is what was
+signed, read back from the bytes. Prefer it to mocking modules: mocks of the
+signing path passed for months while ERC-20 `send` could not work at all.
 
 **Do not run `auth connect`, `auth login` or `auth setup` while testing.** Two
 of them open a real WalletConnect pairing or send a real OTP email.
 
-**The policy sees `{ chain, to, value }` and nothing else.** An ERC-20
-transfer reaches it as `{ to: <the token contract>, value: 0n }`, so
-`maxValue` never sees a token amount, and `allowedDestinations` never sees a
-token's recipient: listing a token's contract lets that token go to anyone,
-and not listing it blocks the token entirely. Swaps, approvals and Aave calls
-go to a router, pool or token contract, which must be listed too. The docs
-have claimed twice that one rule or the other bounds tokens; do not
-reintroduce either claim.
+**`allowedDestinations` does not bound who receives tokens.** It checks a
+transaction's `to`, which for a token is its contract. `allowedRecipients` does,
+because `policy/decode.ts` reads the calldata. The docs have claimed the former
+twice; do not reintroduce it.
+
+**A transaction the policy cannot read is `unknown`, and is never signed**, with or
+without a policy. A new kind of transaction has to be taught to `policy/decode.ts`
+first.
+
+**`loosens()` decides what an agent may change on its own.** A new rule has to be
+added there as well as to the evaluator: one it does not compare is one an agent
+can lift.
 
 **`loadPolicy()` returns three states, not two:** `Policy | null | "unreadable"`.
 "Absent" permits everything; "unreadable" refuses everything. Collapsing them is
-a fail-open, and it has happened twice. In `src/mcp/handlers/policy.ts` the
-branch **order** is what protects it: `isEmptyPolicy("unreadable")` evaluates to
-`true`, because every field read on a string primitive returns `undefined`, so
-the string must be checked first.
+a fail-open, and it has happened twice. `readPolicyReport()` has the three spelled
+out for whoever shows a policy.
 
 **The dev host shows the built widget, not the source.** Its iframe loads
 `ui/dist/index.html`, built once when `pnpm dev:ui` starts; Vite's HMR covers
 only the host page. After editing anything under `ui/src`, run `pnpm build:ui`
-and reload, or the change is invisible. `open_fibx`'s document has a byte
-guard in `src/mcp/ui.test.ts` (under 400,000 bytes); keep the widget's
-dependencies to what `ui/src` already imports.
+and reload, or the change is invisible. The document and the bundle have byte
+budgets in `scripts/check-bundle.mjs`; keep the widget's dependencies to what
+`ui/src` already imports, and import nothing into it that pulls in viem.
 
 **`fibx send` simulates before it signs.** On an address with no gas money the
 simulation fails at `eth_estimateGas` before the policy is consulted, so an
@@ -114,26 +145,18 @@ empty throwaway wallet cannot demonstrate a policy refusal through the CLI.
 repo's pnpm workspace. They carry their own `.npmrc`; `--ignore-workspace` may
 be needed.
 
-**A failed tool call is a normal result, not `isError`.** `withErrorHandling`
-(`src/mcp/tools/error-handling.ts`) returns `{ success: false, error, code,
-rawMessage }`; the SDK sets `isError` only for what it raises itself, such as
-input validation. So `ui/src/rpc.ts` throws on either shape, and because the
-host still renders the `ui://` document bound to the tool, `ui/src/main.tsx`
-checks `success === false` before drawing anything from the payload.
+**A tool's handler returns data and throws; `asTool` speaks MCP**
+(`src/mcp/tools/as-tool.ts`). A failure is `isError: true` with
+`{ success: false, error, code, details? }` as JSON text, and the host still
+draws the `ui://` document bound to the tool, so the widget checks for it before
+drawing anything. A tool that sends is registered with `asWriteTool`, which keeps
+the answer to a cancelled call for the next identical one.
 
-**Do not bump `@modelcontextprotocol/sdk` to meet `ext-apps`' peer range.**
-`ext-apps` asks for a newer SDK than the `^1.27.1` pinned here, but
-`registerAppTool`/`registerAppResource` are passthroughs to
-`registerTool`/`registerResource`, and the `ui/initialize` handshake is
-`ext-apps`' own postMessage protocol, so the stdio SDK version is independent. A
-bump is an untested migration of every tool for no evidenced gain.
+**A tool's `readOnlyHint` is load-bearing.** `--read-only` serves whatever has
+it, and hosts run those without asking.
 
-**The policy commands still throw plain `Error`.** `applyRule`/`removeRule`
-(`src/commands/policy/index.ts`) do, so over MCP a bad rule name arrives as
-`UNKNOWN_ERROR`, and `parseEvmError` can rewrite its text (`Unknown chain: 429`
-reads as "RPC rate limited"). Promoting them to `FibxError(VALIDATION_ERROR)`
-fixes both but changes the CLI's output at each throw site, so it is its own
-change. The same file's messages tell MCP callers to run `fibx policy clear`.
+**MCP SDK v1 gets fixes until about 2027-01-27.** Moving to v2 and protocol
+revision 2026-07-28 is a migration of its own, and the next one due.
 
 ## How work is done here
 
@@ -154,24 +177,11 @@ Isolated work happens in `.claude/worktrees/`, also gitignored.
 
 ## Releasing
 
-```bash
-pnpm test && pnpm typecheck && pnpm build
-```
-
-Bump `package.json` **and** `server.json` together, then:
-
-```bash
-npm publish
-```
-
-```bash
-./mcp-publisher publish
-```
-
-The registry step needs `fibrous-mcp-key.pem` (gitignored, local only) and
-proves ownership of `fibrous.finance` via DNS. The published name is
-`finance.fibrous/fibx`; `package.json`'s `mcpName` must match `server.json`'s
-`name` exactly.
+`CONTRIBUTING.md` has the steps. A pushed `v*` tag publishes from GitHub Actions
+with provenance once the maintainer approves it; the MCP registry step is by hand
+and needs `fibrous-mcp-key.pem` (gitignored, local only). The published name is
+`finance.fibrous/fibx`, and `package.json`'s `mcpName` must match `server.json`'s
+`name` exactly. `node scripts/check-release.mjs` checks that everything agrees.
 
 ## The ecosystem
 

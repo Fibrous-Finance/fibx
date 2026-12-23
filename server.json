@@ -2,7 +2,7 @@
 	"$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
 	"name": "finance.fibrous/fibx",
 	"title": "FibX",
-	"description": "Swap, transfer, portfolio and Aave V3 on Base, HyperEVM and Monad, with the FibX app as MCP Apps UI.",
+	"description": "Swaps, transfers and portfolio on Base, HyperEVM and Monad, Aave V3 on Base, and the FibX app.",
 	"version": "0.10.2",
 	"websiteUrl": "https://docs.fibrous.finance/fibx-agent",
 	"repository": {
@@ -40,7 +40,7 @@
 				},
 				{
 					"name": "FIBX_WC_PROJECT_ID",
-					"description": "WalletConnect Cloud project id used by connect_wallet. Optional; a shared public id ships in the bundle. Set your own from cloud.reown.com if the shared id's quota is exhausted.",
+					"description": "WalletConnect Cloud project id used by connect_wallet. Optional; a shared public id ships in the bundle. Set your own from dashboard.reown.com if the shared id's quota is exhausted.",
 					"isRequired": false,
 					"isSecret": false
 				}
