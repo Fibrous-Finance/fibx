@@ -1,0 +1,54 @@
+name: Bug report
+description: FibX did something other than what you asked, or failed.
+labels: [bug]
+body:
+    - type: markdown
+      attributes:
+          value: |
+              **Never paste a private key, `session.json`, `encryption-key`, a token or an RPC URL here.** RPC URLs often contain an API key. This issue is public, and so is its edit history.
+
+              If the bug lets something past the signing policy, signs something you did not ask for, or exposes a key, [report it privately](https://github.com/Fibrous-Finance/fibx/security/advisories/new) instead.
+    - type: textarea
+      id: what
+      attributes:
+          label: What happened, and what did you expect?
+          description: Include the exact error text and its code. A transaction hash is public and helps, if you do not mind linking it to your account.
+      validations:
+          required: true
+    - type: textarea
+      id: steps
+      attributes:
+          label: Steps to reproduce
+          description: The command, or what you asked the agent and which tool it called.
+      validations:
+          required: true
+    - type: dropdown
+      id: surface
+      attributes:
+          label: Where
+          options:
+              - CLI
+              - MCP server
+              - FibX app (the UI inside an MCP host)
+      validations:
+          required: true
+    - type: input
+      id: host
+      attributes:
+          label: MCP host and version
+          placeholder: Claude Desktop 1.2.3
+    - type: textarea
+      id: doctor
+      attributes:
+          label: Output of `fibx doctor --json`
+          description: Read it before you paste it, and remove anything you would not publish. If the command does not exist in your version, give `fibx --version`, `node --version` and your OS.
+          render: json
+      validations:
+          required: true
+    - type: checkboxes
+      id: secrets
+      attributes:
+          label: Before you submit
+          options:
+              - label: There is no private key, session file, token or RPC URL in this report.
+                required: true

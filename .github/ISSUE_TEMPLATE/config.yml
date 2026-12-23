@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+    - name: Report a security problem
+      url: https://github.com/Fibrous-Finance/fibx/security/advisories/new
+      about: Policy bypasses, wrong signatures and leaked keys go here, privately. Please do not open an issue.

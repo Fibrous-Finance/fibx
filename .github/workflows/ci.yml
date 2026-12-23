@@ -39,6 +39,7 @@ jobs:
               with:
                   node-version: ${{ matrix.node }}
                   cache: pnpm
+            - run: node scripts/check-release.mjs
             - run: pnpm install --frozen-lockfile
             - run: pnpm typecheck
             - run: pnpm lint
@@ -47,13 +48,34 @@ jobs:
             - run: pnpm build
             - run: node dist/index.js --version
             - run: node scripts/smoke.mjs
+            # The release workflow needs it; a tag is too late to find it broken.
+            - run: node scripts/sbom.mjs > /dev/null
             - if: matrix.node == '22.13.0'
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
                   name: dist
-                  path: dist/index.js
+                  path: |
+                      dist/index.js
+                      dist/THIRD_PARTY_LICENSES.txt
                   if-no-files-found: error
                   retention-days: 3
+
+    # Its own job: a new advisory is news about a dependency, and must not hide
+    # whether the code works.
+    audit:
+        name: audit
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+            - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+              with:
+                  node-version: "lts/*"
+                  package-manager-cache: false
+            - run: pnpm audit --audit-level high
 
     runtime:
         name: runtime (Node ${{ matrix.node }})
@@ -63,9 +85,9 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                # The lowest release of each supported LTS line, from engines.node
+                # The lowest supported release of each Node line, from engines.node
                 # (^20.17.0 || ^22.13.0 || >=23.5.0), plus the current LTS.
-                node: ["20.17.0", "22.13.0", "24.0.0", "26.0.0", "lts/*"]
+                node: ["20.17.0", "22.13.0", "23.5.0", "24.0.0", "25.0.0", "26.0.0", "lts/*"]
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:

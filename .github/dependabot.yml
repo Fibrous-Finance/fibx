@@ -1,0 +1,29 @@
+version: 2
+
+# The cooldown matches minimumReleaseAge in pnpm-workspace.yaml: a version pnpm
+# would refuse to resolve is not worth a pull request. Security updates skip the
+# cooldown but not pnpm's setting; see the note there for an urgent fix.
+updates:
+    - package-ecosystem: npm
+      directory: /
+      schedule:
+          interval: weekly
+      cooldown:
+          default-days: 7
+      commit-message:
+          prefix: build
+      groups:
+          minor-and-patch:
+              update-types: [minor, patch]
+
+    - package-ecosystem: github-actions
+      directory: /
+      schedule:
+          interval: weekly
+      cooldown:
+          default-days: 7
+      commit-message:
+          prefix: ci
+      groups:
+          actions:
+              update-types: [minor, patch]
