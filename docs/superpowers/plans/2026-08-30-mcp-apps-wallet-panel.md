@@ -928,9 +928,7 @@ export type ConnectStatus = {
 };
 
 export type PollDecision =
-	| { action: "poll"; attempt: number }
-	| { action: "stop" }
-	| { action: "expired" };
+	{ action: "poll"; attempt: number } | { action: "stop" } | { action: "expired" };
 
 /** Roughly two minutes at one second per attempt. */
 export const MAX_POLL_ATTEMPTS = 120;
