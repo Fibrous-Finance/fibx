@@ -1,4 +1,4 @@
-import { encodeFunctionData, type Address, type PublicClient } from "viem";
+import { encodeFunctionData, type Address, type Hex, type PublicClient } from "viem";
 import { ErrorCode, FibxError } from "../../lib/errors.js";
 
 export const ERC20_ABI = [
@@ -41,20 +41,11 @@ export const ERC20_ABI = [
 	},
 ] as const;
 
-export async function getERC20Balance(
-	client: PublicClient,
-	tokenAddress: Address,
-	walletAddress: Address
-): Promise<bigint> {
-	return client.readContract({
-		address: tokenAddress,
-		abi: ERC20_ABI,
-		functionName: "balanceOf",
-		args: [walletAddress],
-	});
+export function encodeTransfer(to: Address, amount: bigint): Hex {
+	return encodeFunctionData({ abi: ERC20_ABI, functionName: "transfer", args: [to, amount] });
 }
 
-export function encodeApprove(spender: Address, amount: bigint): `0x${string}` {
+export function encodeApprove(spender: Address, amount: bigint): Hex {
 	return encodeFunctionData({
 		abi: ERC20_ABI,
 		functionName: "approve",
@@ -73,6 +64,19 @@ export async function getAllowance(
 		abi: ERC20_ABI,
 		functionName: "allowance",
 		args: [owner, spender],
+	});
+}
+
+export async function getTokenBalance(
+	client: PublicClient,
+	tokenAddress: Address,
+	owner: Address
+): Promise<bigint> {
+	return client.readContract({
+		address: tokenAddress,
+		abi: ERC20_ABI,
+		functionName: "balanceOf",
+		args: [owner],
 	});
 }
 
@@ -134,14 +138,14 @@ export const WETH_ABI = [
 	},
 ] as const;
 
-export function encodeDeposit(): `0x${string}` {
+export function encodeDeposit(): Hex {
 	return encodeFunctionData({
 		abi: WETH_ABI,
 		functionName: "deposit",
 	});
 }
 
-export function encodeWithdraw(amount: bigint): `0x${string}` {
+export function encodeWithdraw(amount: bigint): Hex {
 	return encodeFunctionData({
 		abi: WETH_ABI,
 		functionName: "withdraw",

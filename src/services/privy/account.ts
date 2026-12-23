@@ -1,73 +1,79 @@
-import { toHex, type Address } from "viem";
-import { toAccount } from "viem/accounts";
-import { apiSignTransaction, apiSignMessage, apiSignTypedData } from "../api/client.js";
+import {
+	isAddressEqual,
+	parseTransaction,
+	recoverTransactionAddress,
+	serializeTransaction,
+	toHex,
+	type Address,
+	type Hex,
+	type TransactionSerializableEIP1559,
+	type TransactionSerializedEIP1559,
+} from "viem";
+import { apiSignTransaction } from "../api/client.js";
+import { ErrorCode, FibxError } from "../../lib/errors.js";
 
-// Creates a viem Account adapter that signs via fibx-server backend.
-export function toPrivyViemAccount(token: string, walletId: string, address: string) {
-	return toAccount({
-		address: address as Address,
-		async signTransaction(transaction: Record<string, unknown>) {
-			const { chainId, ...txParams } = transaction;
+interface PrivyWallet {
+	token: string;
+	walletId: string;
+	address: Address;
+}
 
-			const privyTx: Record<string, string | number | undefined> = {
-				chain_id: toHex(chainId as number),
-				to: txParams.to as string | undefined,
-				data: txParams.data as string | undefined,
-				value: txParams.value != null ? toHex(txParams.value as bigint) : undefined,
-				nonce: txParams.nonce != null ? toHex(txParams.nonce as number) : undefined,
-				gas_limit: txParams.gas != null ? toHex(txParams.gas as bigint) : undefined,
-				max_fee_per_gas:
-					txParams.maxFeePerGas != null
-						? toHex(txParams.maxFeePerGas as bigint)
-						: undefined,
-				max_priority_fee_per_gas:
-					txParams.maxPriorityFeePerGas != null
-						? toHex(txParams.maxPriorityFeePerGas as bigint)
-						: undefined,
-				type:
-					txParams.type === "eip1559"
-						? 2
-						: txParams.type === "eip2930"
-							? 1
-							: txParams.type === "legacy"
-								? 0
-								: txParams.type === "eip4844"
-									? 4
-									: undefined,
-			};
-
-			const cleanTx = Object.fromEntries(
-				Object.entries(privyTx).filter(([, v]) => v !== undefined)
-			);
-
-			const result = await apiSignTransaction(walletId, cleanTx, token);
-			return result.signedTransaction as `0x${string}`;
+/**
+ * Has fibx-server sign a transaction with the user's Privy wallet, and checks
+ * that what came back is that transaction, signed by that wallet. The policy
+ * approved the request; only this comparison makes it approve the signature.
+ */
+export async function signWithPrivy(
+	tx: TransactionSerializableEIP1559,
+	{ token, walletId, address }: PrivyWallet
+): Promise<Hex> {
+	const { signedTransaction } = await apiSignTransaction(
+		walletId,
+		{
+			type: 2,
+			chain_id: toHex(tx.chainId),
+			nonce: toHex(tx.nonce ?? 0),
+			...(tx.to ? { to: tx.to } : {}),
+			...(tx.data ? { data: tx.data } : {}),
+			value: toHex(tx.value ?? 0n),
+			gas_limit: toHex(tx.gas ?? 0n),
+			max_fee_per_gas: toHex(tx.maxFeePerGas ?? 0n),
+			max_priority_fee_per_gas: toHex(tx.maxPriorityFeePerGas ?? 0n),
 		},
+		token
+	);
 
-		async signMessage({
-			message,
-		}: {
-			message: { raw: string | Uint8Array } | string | Uint8Array;
-		}) {
-			let messageContent: string;
-			if (typeof message === "object" && "raw" in message) {
-				messageContent =
-					typeof message.raw === "string"
-						? message.raw
-						: Buffer.from(message.raw).toString("hex");
-			} else if (message instanceof Uint8Array) {
-				messageContent = Buffer.from(message).toString("hex");
-			} else {
-				messageContent = message as string;
-			}
+	const signed = signedTransaction as TransactionSerializedEIP1559;
+	if (!(await isSignatureOf(tx, signed, address))) {
+		throw new FibxError(
+			ErrorCode.PRIVY_ERROR,
+			"fibx-server returned a signature for a different transaction. Nothing was sent."
+		);
+	}
+	return signed;
+}
 
-			const result = await apiSignMessage(walletId, messageContent, token);
-			return result.signature as `0x${string}`;
-		},
-
-		async signTypedData(typedData: Record<string, unknown>) {
-			const result = await apiSignTypedData(walletId, typedData, token);
-			return result.signature as `0x${string}`;
-		},
-	});
+/**
+ * Our transaction with the returned signature has to give the returned bytes.
+ * Compared field by field, a field nobody thought of slips through: one came
+ * back with an authorization list, which hands the account to a contract.
+ */
+async function isSignatureOf(
+	tx: TransactionSerializableEIP1559,
+	signed: TransactionSerializedEIP1559,
+	address: Address
+): Promise<boolean> {
+	try {
+		const { r, s, yParity } = parseTransaction(signed);
+		if (!r || !s || yParity === undefined) return false;
+		return (
+			serializeTransaction(tx, { r, s, yParity }) === signed.toLowerCase() &&
+			isAddressEqual(
+				await recoverTransactionAddress({ serializedTransaction: signed }),
+				address
+			)
+		);
+	} catch {
+		return false;
+	}
 }

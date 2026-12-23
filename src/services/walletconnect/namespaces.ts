@@ -1,7 +1,11 @@
+import { isAddress, type Address } from "viem";
 import { CHAIN_NAMES, SUPPORTED_CHAINS } from "../chain/constants.js";
 
-/** Methods this client actually calls. */
-const METHODS = ["eth_sendTransaction", "personal_sign", "eth_signTypedData_v4"];
+/**
+ * All FibX ever asks a wallet to do, so all it asks to be allowed. A signature
+ * can move money too (a permit), and the policy would not have seen it.
+ */
+export const SEND_TRANSACTION = "eth_sendTransaction";
 
 const EVENTS = ["chainChanged", "accountsChanged"];
 
@@ -20,27 +24,24 @@ export function buildOptionalNamespaces(): {
 } {
 	return {
 		eip155: {
-			chains: CHAIN_NAMES.map((name) => caip2(SUPPORTED_CHAINS[name]!.id)),
-			methods: [...METHODS],
+			chains: CHAIN_NAMES.map((name) => caip2(SUPPORTED_CHAINS[name].id)),
+			methods: [SEND_TRANSACTION],
 			events: [...EVENTS],
 		},
 	};
 }
 
-/** CAIP-10 accounts look like `eip155:8453:0xabc…`; the address is the last segment. */
+/**
+ * The first EVM address a wallet shared. Its accounts look like
+ * `eip155:8453:0xabc…` (CAIP-10), under `eip155` or, as the standard also has
+ * it, under a key for each chain. What the wallet writes there is unchecked.
+ */
 export function firstAccountAddress(
 	namespaces: Record<string, { accounts: string[] }>
-): string | null {
-	const account = namespaces.eip155?.accounts?.[0];
-	if (!account) return null;
-	const address = account.split(":")[2];
-	return address ?? null;
-}
-
-export function sessionHasChain(
-	namespaces: Record<string, { accounts: string[] }>,
-	chainId: number
-): boolean {
-	const prefix = `${caip2(chainId)}:`;
-	return (namespaces.eip155?.accounts ?? []).some((a) => a.startsWith(prefix));
+): Address | null {
+	for (const account of Object.values(namespaces).flatMap(({ accounts }) => accounts)) {
+		const [namespace, , address = ""] = account.split(":");
+		if (namespace === "eip155" && isAddress(address, { strict: false })) return address;
+	}
+	return null;
 }

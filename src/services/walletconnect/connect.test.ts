@@ -1,187 +1,152 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
-import { FibxError, ErrorCode } from "../../lib/errors.js";
+import { chmodSync, mkdirSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanUp } from "../../lib/cleanup.js";
+import { paths } from "../../lib/config.js";
+import { ErrorCode } from "../../lib/errors.js";
+import { FakeRelay, type RelayOptions } from "../../testing/relay.js";
+import { resetMachine, WALLET } from "../../testing/wallet.js";
+import { createPairing, endWalletConnectSession, getActiveSession } from "./connect.js";
 
-const mocks = vi.hoisted(() => ({
-	getSignClient: vi.fn(),
-	destroy: vi.fn(),
-	walletConnectStore: vi.fn(),
+vi.mock("@walletconnect/sign-client", () => ({
+	default: { init: (options: RelayOptions) => relay.init(options) },
 }));
-vi.mock("./client.js", () => ({
-	getSignClient: mocks.getSignClient,
-	walletConnectStore: mocks.walletConnectStore,
-}));
 
-const { createPairing, getActiveSession, endWalletConnectSession } = await import("./connect.js");
+let relay: FakeRelay;
 
-const APPROVED = {
-	topic: "topic-1",
-	namespaces: {
-		eip155: { accounts: ["eip155:8453:0xAbC0000000000000000000000000000000000001"] },
-	},
-};
-
-beforeEach(() => {
-	vi.clearAllMocks();
-	mocks.walletConnectStore.mockReturnValue({ destroy: mocks.destroy });
+beforeEach(async () => {
+	await cleanUp();
+	resetMachine();
+	relay = new FakeRelay();
 });
 
-describe("createPairing", () => {
-	it("returns the uri and resolves to the approved address", async () => {
-		mocks.getSignClient.mockResolvedValue({
-			connect: vi.fn().mockResolvedValue({
-				uri: "wc:abc@2?relay-protocol=irn&symKey=deadbeef",
-				approval: vi.fn().mockResolvedValue(APPROVED),
-			}),
-		});
+async function pair() {
+	const { approval } = await createPairing();
+	return approval();
+}
 
-		const pairing = await createPairing();
-		expect(pairing.uri).toMatch(/^wc:/);
+describe("a pairing", () => {
+	it("resolves to the wallet's address, and is there for the next process", async () => {
+		const { topic, address } = await pair();
+		await cleanUp();
 
-		const session = await pairing.approval();
-		expect(session.topic).toBe("topic-1");
-		expect(session.address).toBe("0xAbC0000000000000000000000000000000000001");
+		expect(address).toBe(WALLET);
+		await expect(getActiveSession(topic)).resolves.toMatchObject({ topic });
+		expect(relay.started).toBe(2);
 	});
 
-	it("fails clearly when the relay returns no uri", async () => {
-		mocks.getSignClient.mockResolvedValue({
-			connect: vi.fn().mockResolvedValue({ uri: undefined, approval: vi.fn() }),
+	/**
+	 * sign-client rejects with the wallet's bare `{ code, message }`, and with the
+	 * same shape when the proposal runs out. Read as an Error, both said
+	 * "[object Object]".
+	 */
+	it.each([
+		[{ code: 5000, message: "User rejected." }, "the connection: User rejected."],
+		[{ code: 0, message: "Proposal expired" }, "the connection: Proposal expired"],
+		// Zerion's Cancel. The sentence must not trail a colon.
+		[{ code: 5000, message: "" }, "the connection."],
+	])("says why the wallet did not approve it: %o", async (answer, reason) => {
+		relay.onPairing = () => Promise.reject(answer);
+
+		await expect(pair()).rejects.toMatchObject({
+			code: ErrorCode.WALLET_ERROR,
+			message: `Wallet did not approve ${reason}`,
 		});
+	});
+
+	// The reason is whatever the other side sent, and it ends up in a terminal.
+	it("takes escape sequences out of the wallet's words", async () => {
+		relay.onPairing = () =>
+			Promise.reject({ code: 5000, message: "\x1b]52;c;cHduZWQ=\x07No\u202e thanks" });
+
+		await expect(pair()).rejects.toThrow(/: \]52;c;cHduZWQ=No thanks$/);
+	});
+
+	it("fails clearly when the relay cannot be reached", async () => {
+		relay.reachable = false;
 
 		await expect(createPairing()).rejects.toMatchObject({
 			code: ErrorCode.WALLET_ERROR,
+			message: expect.stringContaining("Could not open a WalletConnect pairing: Socket"),
 		});
 	});
 
-	// The relay can also fail before a uri exists at all — e.g. unreachable.
-	it("wraps a proposal failure as WALLET_ERROR", async () => {
-		mocks.getSignClient.mockResolvedValue({
-			connect: vi.fn().mockRejectedValue(new Error("Relay unreachable")),
-		});
+	// Nothing would ever use the connection that the wallet goes on listing.
+	it("fails when the wallet shares no account, and is over there too", async () => {
+		relay.onPairing = () => Promise.resolve([]);
 
-		await expect(createPairing()).rejects.toMatchObject({
+		await expect(pair()).rejects.toMatchObject({
 			code: ErrorCode.WALLET_ERROR,
+			message: expect.stringContaining("shared no account"),
 		});
+		expect(relay.ended).toEqual(["topic-1"]);
 	});
 
-	// A user closing the wallet is a normal outcome, not a crash.
-	it("surfaces a rejected pairing as WALLET_ERROR", async () => {
-		mocks.getSignClient.mockResolvedValue({
-			connect: vi.fn().mockResolvedValue({
-				uri: "wc:abc@2",
-				approval: vi.fn().mockRejectedValue(new Error("User rejected.")),
-			}),
-		});
-
-		const pairing = await createPairing();
-		await expect(pairing.approval()).rejects.toBeInstanceOf(FibxError);
-	});
-
-	it("fails when the wallet approves no account", async () => {
-		mocks.getSignClient.mockResolvedValue({
-			connect: vi.fn().mockResolvedValue({
-				uri: "wc:abc@2",
-				approval: vi.fn().mockResolvedValue({
-					topic: "topic-2",
-					namespaces: { eip155: { accounts: [] } },
-				}),
-			}),
-		});
-
-		const pairing = await createPairing();
-		await expect(pairing.approval()).rejects.toMatchObject({
-			code: ErrorCode.WALLET_ERROR,
-		});
+	// The SDK goes on without its file, and the next command would find nothing.
+	// Root writes regardless.
+	it.skipIf(process.getuid?.() === 0)("fails when the keys to it cannot be saved", async () => {
+		mkdirSync(paths.config, { recursive: true });
+		relay.onPairing = async () => {
+			chmodSync(paths.config, 0o500);
+			return ["base"];
+		};
+		try {
+			await expect(pair()).rejects.toMatchObject({
+				code: ErrorCode.WALLET_ERROR,
+				message: expect.stringMatching(/could not be saved: EACCES/),
+			});
+		} finally {
+			chmodSync(paths.config, 0o700);
+		}
+		expect(relay.ended).toEqual(["topic-1"]);
 	});
 });
 
 describe("getActiveSession", () => {
-	it("returns the stored session", async () => {
-		mocks.getSignClient.mockResolvedValue({
-			session: { get: vi.fn().mockReturnValue(APPROVED) },
-		});
-
-		await expect(getActiveSession("topic-1")).resolves.toEqual(APPROVED);
-	});
-
-	it("reports an expired session with a reconnect instruction", async () => {
-		mocks.getSignClient.mockResolvedValue({
-			session: {
-				get: vi.fn(() => {
-					throw new Error("No matching key");
-				}),
-			},
-		});
-
+	it("says how to pair again when the wallet has ended it", async () => {
 		await expect(getActiveSession("gone")).rejects.toMatchObject({
 			code: ErrorCode.SESSION_EXPIRED,
+			message: expect.stringContaining("fibx auth connect"),
 		});
-		await expect(getActiveSession("gone")).rejects.toThrow(/fibx auth connect/);
 	});
 });
 
-describe("endWalletConnectSession", () => {
-	// Without this the wallet keeps listing FibX as an active connection long
-	// after "Logged out. Session cleared.", and the keys authorising it stay in
-	// the config directory.
-	it("disconnects the wallet's side and removes the pairing material", async () => {
-		const disconnect = vi.fn().mockResolvedValue(undefined);
-		mocks.getSignClient.mockResolvedValue({ disconnect });
+describe("ending a session", () => {
+	afterEach(() => void vi.useRealTimers());
 
-		await endWalletConnectSession("topic-1");
+	it("tells the wallet, and drops the keys to it", async () => {
+		const { topic } = await pair();
 
-		expect(disconnect).toHaveBeenCalledWith({
-			topic: "topic-1",
-			reason: { code: 6000, message: "User disconnected." },
-		});
-		expect(mocks.destroy).toHaveBeenCalledTimes(1);
+		await endWalletConnectSession(topic);
+
+		expect(relay.ended).toEqual([topic]);
+		await expect(getActiveSession(topic)).rejects.toThrow("no longer active");
 	});
 
-	// The user asked to leave. An unreachable relay, or a session the wallet has
-	// already dropped, must not keep them logged in — and the local key material
-	// goes regardless, which is the half that matters if only one can be done.
-	it("still removes the pairing material when the relay refuses", async () => {
-		mocks.getSignClient.mockRejectedValue(new Error("Relay unreachable"));
+	it("is no error when the wallet cannot be told, or ended it first", async () => {
+		await expect(endWalletConnectSession("gone")).resolves.toBeUndefined();
 
-		await expect(endWalletConnectSession("topic-1")).resolves.toBeUndefined();
-		expect(mocks.destroy).toHaveBeenCalledTimes(1);
+		const { topic } = await pair();
+		relay.reachable = false;
+		await expect(endWalletConnectSession(topic)).resolves.toBeUndefined();
 	});
 
-	// A walletconnect session with no topic cannot be disconnected, but its
-	// store still has to go.
-	it("removes the pairing material without a topic to disconnect", async () => {
-		await endWalletConnectSession(undefined);
-
-		expect(mocks.getSignClient).not.toHaveBeenCalled();
-		expect(mocks.destroy).toHaveBeenCalledTimes(1);
-	});
-
-	// A rejection is already handled above, but a stall is not a rejection.
-	// disconnect() reaches Relayer.connect(), which retries five times with 15s
-	// timeouts plus backoff, so a reachable-but-blackholed relay would sit on the
-	// user's terminal for minutes after they asked to leave.
-	it("gives up on a disconnect that never settles", async () => {
+	/**
+	 * A stall is not a rejection. The SDK retries five times with 15-second
+	 * timeouts plus backoff, so a relay that takes the connection and says nothing
+	 * would hold the terminal for minutes after the user asked to leave.
+	 */
+	it.each([
+		["is told", () => (relay.onDisconnect = () => new Promise(() => {}))],
+		["is connected to", () => (relay.init = () => new Promise(() => {}))],
+	])("gives up on a relay that does not answer when it %s", async (_when, stall) => {
+		const { topic } = await pair();
+		await cleanUp();
+		stall();
 		vi.useFakeTimers();
-		try {
-			const disconnect = vi.fn(() => new Promise<void>(() => {}));
-			mocks.getSignClient.mockResolvedValue({ disconnect });
 
-			const done = endWalletConnectSession("topic-1");
-			await vi.runAllTimersAsync();
+		const ended = endWalletConnectSession(topic);
+		await vi.advanceTimersByTimeAsync(5_000);
 
-			await expect(done).resolves.toBeUndefined();
-			expect(mocks.destroy).toHaveBeenCalledTimes(1);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("does not fail a logout when the store cannot be removed", async () => {
-		const disconnect = vi.fn().mockResolvedValue(undefined);
-		mocks.getSignClient.mockResolvedValue({ disconnect });
-		mocks.destroy.mockImplementation(() => {
-			throw new Error("EACCES");
-		});
-
-		await expect(endWalletConnectSession("topic-1")).resolves.toBeUndefined();
+		await expect(ended).resolves.toBeUndefined();
 	});
 });

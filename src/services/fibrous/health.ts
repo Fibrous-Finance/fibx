@@ -1,31 +1,20 @@
+import { z } from "zod";
 import { FIBROUS_BASE_URL } from "../../lib/config.js";
+import { fetchJson } from "../../lib/fetch.js";
+import { plainText } from "../../lib/text.js";
 import type { ChainConfig } from "../chain/constants.js";
-import { ErrorCode, FibxError } from "../../lib/errors.js";
-import { fetchWithTimeout } from "../../lib/fetch.js";
 
-interface HealthResponse {
-	status: number;
-	message: string;
-	meta?: {
-		apiVersion: string;
-		timestamp: string;
-	};
-}
+const healthSchema = z.object({ message: z.string() });
 
-export async function checkHealth(chain: ChainConfig): Promise<HealthResponse> {
+/** What the Fibrous API says about itself, or null when it does not answer. */
+export async function checkHealth(chain: ChainConfig): Promise<string | null> {
 	try {
-		const url = `${FIBROUS_BASE_URL}/${chain.fibrousNetwork}/v2/healthcheck`;
-		const res = await fetchWithTimeout(url, { timeoutMs: 10_000 });
-
-		if (!res.ok) {
-			throw new Error(`HTTP ${res.status}`);
-		}
-
-		return (await res.json()) as HealthResponse;
-	} catch (error) {
-		throw new FibxError(
-			ErrorCode.FIBROUS_ERROR,
-			`Fibrous health check failed: ${error instanceof Error ? error.message : String(error)}`
-		);
+		const body = await fetchJson(`${FIBROUS_BASE_URL}/${chain.fibrousNetwork}/v2/healthcheck`, {
+			timeoutMs: 10_000,
+			retries: 0,
+		});
+		return plainText(healthSchema.parse(body).message, 100);
+	} catch {
+		return null;
 	}
 }

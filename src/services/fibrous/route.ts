@@ -1,11 +1,9 @@
-import type { Address } from "viem";
-import { encodeFunctionData } from "viem";
+import { encodeFunctionData, type Address, type Hex } from "viem";
 import { z } from "zod";
 import { FIBROUS_BASE_URL, DEFAULT_SLIPPAGE } from "../../lib/config.js";
 import type { ChainConfig } from "../chain/constants.js";
 import { ErrorCode, FibxError } from "../../lib/errors.js";
-import { withRetry } from "../../lib/retry.js";
-import { fetchWithTimeout } from "../../lib/fetch.js";
+import { fetchJson } from "../../lib/fetch.js";
 
 /**
  * The route API's response, as far as FibX reads it.
@@ -66,6 +64,9 @@ const routeAndCallDataSchema = z.object({
 	router_address: address,
 });
 
+/** The API answers 200 with `success: false` when it has no route. */
+const foundSchema = z.object({ route: z.object({ success: z.literal(true) }) });
+
 export type RouteAndCallDataResponse = z.infer<typeof routeAndCallDataSchema>;
 export type RouteToken = RouteAndCallDataResponse["route"]["inputToken"];
 export type SwapParameter = RouteAndCallDataResponse["calldata"]["swap_parameters"][number];
@@ -81,7 +82,7 @@ export interface RouteParams {
 function rejected(reason: string): FibxError {
 	return new FibxError(
 		ErrorCode.ROUTE_REJECTED,
-		`The route API's response was refused: ${reason} Nothing was signed.`
+		`The route API's response was refused, so the swap was not signed: ${reason}`
 	);
 }
 
@@ -130,6 +131,8 @@ const SLIPPAGE_SCALE = 100_000_000n; // slippage percent × 10⁶, over 100 × 1
  *   literal comparison would refuse every native swap.
  * - amount_in equals the requested amount, and destination the requested one
  *   (case-insensitively; the API echoes the request's letter case).
+ * - amount_out equals the quoted output. The contract does not enforce it, but
+ *   the policy's maxSlippage is measured from it.
  * - min_received is not below the quoted output less the requested slippage.
  *   The API computes outputAmount × (1 − slippage/100) rounded up (1786442 at
  *   0.5% gives 1777510); this refuses only below the exact value rounded down,
@@ -137,8 +140,8 @@ const SLIPPAGE_SCALE = 100_000_000n; // slippage percent × 10⁶, over 100 × 1
  *
  * What this does not prove: that the quoted output is a fair price.
  * outputAmount comes from the same response, so a response that quotes low
- * and floors low is consistent and passes. The slippage bound and the user's
- * own reading of the quote are the defence there.
+ * and floors low is consistent and passes. assertAcceptableImpact
+ * (services/trade/pair.ts) is the defence there.
  */
 function verifyMatchesRequest(
 	data: RouteAndCallDataResponse,
@@ -170,6 +173,11 @@ function verifyMatchesRequest(
 	if (!same(r.destination, params.destination)) {
 		throw rejected(`it pays ${r.destination}, not ${params.destination}.`);
 	}
+	if (BigInt(r.amount_out) !== BigInt(data.route.outputAmount)) {
+		throw rejected(
+			`its calldata expects ${r.amount_out} base units, not the quoted ${data.route.outputAmount}.`
+		);
+	}
 
 	const slippage = params.slippage ?? DEFAULT_SLIPPAGE;
 	const quoted = BigInt(data.route.outputAmount);
@@ -186,66 +194,40 @@ export async function getRouteAndCallData(
 	params: RouteParams,
 	chain: ChainConfig
 ): Promise<RouteAndCallDataResponse> {
-	const slippage = params.slippage ?? DEFAULT_SLIPPAGE;
-
 	const url = new URL(`${FIBROUS_BASE_URL}/${chain.fibrousNetwork}/v2/routeAndCallData`);
 	url.searchParams.set("amount", params.amount);
 	url.searchParams.set("tokenInAddress", params.tokenInAddress);
 	url.searchParams.set("tokenOutAddress", params.tokenOutAddress);
-	url.searchParams.set("slippage", slippage.toString());
+	url.searchParams.set("slippage", (params.slippage ?? DEFAULT_SLIPPAGE).toString());
 	url.searchParams.set("destination", params.destination);
 
+	let body: unknown;
 	try {
-		const data = await withRetry(
-			async () => {
-				const res = await fetchWithTimeout(url.toString());
-
-				if (!res.ok) {
-					const body = await res.text().catch(() => "");
-					throw new Error(`HTTP ${res.status}: ${body}`);
-				}
-
-				const json = (await res.json()) as { route?: { success?: unknown } };
-
-				if (!json.route?.success) {
-					throw new FibxError(
-						ErrorCode.ROUTE_NOT_FOUND,
-						"No route found for this swap pair"
-					);
-				}
-
-				return verifyRoute(json, chain, params);
-			},
-			{
-				maxRetries: 2,
-				baseDelayMs: 500,
-				// Neither answer changes on a retry: no route is no route, and a
-				// response FibX refuses to sign is not made safer by asking again.
-				shouldRetry: (err) =>
-					!(
-						err instanceof FibxError &&
-						(err.code === ErrorCode.ROUTE_NOT_FOUND ||
-							err.code === ErrorCode.ROUTE_REJECTED)
-					),
-			}
-		);
-
-		return data;
+		body = await fetchJson(url.toString());
 	} catch (error) {
-		if (error instanceof FibxError) throw error;
 		throw new FibxError(
 			ErrorCode.FIBROUS_ERROR,
-			`Route fetch failed: ${error instanceof Error ? error.message : String(error)}`
+			`Route fetch failed: ${error instanceof Error ? error.message : String(error)}`,
+			undefined,
+			{ cause: error }
 		);
 	}
+
+	if (!foundSchema.safeParse(body).success) {
+		throw new FibxError(
+			ErrorCode.ROUTE_NOT_FOUND,
+			"No route found for this pair and amount. Try a smaller amount."
+		);
+	}
+	return verifyRoute(body, chain, params);
 }
 
+/** The router call for a verified route, signed with `minimum` as its floor. */
 export function encodeSwapCalldata(
-	calldata: RouteAndCallDataResponse["calldata"],
-	chain: ChainConfig
-): `0x${string}` {
-	const { route, swap_parameters } = calldata;
-
+	{ route, swap_parameters }: RouteAndCallDataResponse["calldata"],
+	chain: ChainConfig,
+	minimum: bigint
+): Hex {
 	return encodeFunctionData({
 		abi: chain.routerAbi,
 		functionName: "swap",
@@ -255,7 +237,7 @@ export function encodeSwapCalldata(
 				token_out: route.token_out as Address,
 				amount_in: BigInt(route.amount_in),
 				amount_out: BigInt(route.amount_out),
-				min_received: BigInt(route.min_received),
+				min_received: minimum,
 				destination: route.destination as Address,
 				swap_type: route.swap_type,
 			},
@@ -266,7 +248,7 @@ export function encodeSwapCalldata(
 				protocol_id: Number(sp.protocol_id),
 				pool_address: sp.pool_address as Address,
 				swap_type: sp.swap_type,
-				extra_data: (sp.extra_data ?? "0x") as `0x${string}`,
+				extra_data: (sp.extra_data ?? "0x") as Hex,
 			})),
 		],
 	});

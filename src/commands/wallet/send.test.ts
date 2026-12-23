@@ -1,111 +1,81 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-const mocks = vi.hoisted(() => ({
-	requireSession: vi.fn(),
-	getChainConfig: vi.fn(),
-	sendTransaction: vi.fn(),
-	writeContract: vi.fn(),
-	estimateGas: vi.fn(),
-	waitForTransactionReceipt: vi.fn(),
-	outputResult: vi.fn(),
-	spinner: {
-		text: "",
-		start: vi.fn(),
-		succeed: vi.fn(),
-		fail: vi.fn(),
-		warn: vi.fn(),
-	},
-}));
-
-vi.mock("../../services/auth/session.js", () => ({ requireSession: mocks.requireSession }));
-vi.mock("../../services/chain/constants.js", () => ({ getChainConfig: mocks.getChainConfig }));
-vi.mock("../../services/chain/client.js", () => ({
-	getWalletClient: vi.fn(async () => ({
-		sendTransaction: mocks.sendTransaction,
-		writeContract: mocks.writeContract,
-	})),
-	getPublicClient: vi.fn(() => ({
-		estimateGas: mocks.estimateGas,
-		waitForTransactionReceipt: mocks.waitForTransactionReceipt,
-	})),
-}));
-vi.mock("../../services/fibrous/tokens.js", () => ({ resolveToken: vi.fn() }));
-vi.mock("../../lib/format.js", () => ({
-	createSpinner: vi.fn(() => mocks.spinner),
-	outputResult: mocks.outputResult,
-	outputError: vi.fn(() => {
-		process.exitCode = 1;
-	}),
-	formatError: vi.fn((error: unknown) => String(error)),
-}));
-
-import { sendCommand } from "./send.js";
-import { WaitForTransactionReceiptTimeoutError } from "viem";
-import { outputError } from "../../lib/format.js";
+import { beforeEach, describe, expect, it } from "vitest";
+import { decodeFunctionData, erc20Abi, parseEther } from "viem";
 import { ErrorCode } from "../../lib/errors.js";
+import { fibx, fibxJson } from "../../testing/cli.js";
+import { FakeNetwork, RpcFailure } from "../../testing/network.js";
+import { FRIEND, importFreshKey, resetMachine } from "../../testing/wallet.js";
 
-const RECIPIENT = "0x2222222222222222222222222222222222222222";
-const previousExitCode = process.exitCode;
+let network: FakeNetwork;
 
 beforeEach(() => {
-	vi.clearAllMocks();
-	process.exitCode = undefined;
-	mocks.spinner.start.mockReturnValue(mocks.spinner);
-	mocks.requireSession.mockReturnValue({
-		walletAddress: "0x1111111111111111111111111111111111111111",
-	});
-	mocks.getChainConfig.mockReturnValue({ name: "base", nativeSymbol: "ETH", viemChain: {} });
-	mocks.estimateGas.mockResolvedValue(21000n);
-	mocks.sendTransaction.mockResolvedValue("0xsend");
-	vi.spyOn(console, "error").mockImplementation(() => {});
+	resetMachine();
+	importFreshKey();
+	network = new FakeNetwork().install();
 });
 
-afterEach(() => {
-	process.exitCode = previousExitCode;
-});
+describe("fibx send", () => {
+	it("sends the native coin and says who got it", async () => {
+		const { data, stderr, exitCode } = await fibxJson("send", "0.5", FRIEND);
 
-// "Transfer confirmed" used to print as soon as the hash came back.
-describe("sendCommand", () => {
-	it("says confirmed only after a successful receipt", async () => {
-		mocks.waitForTransactionReceipt.mockResolvedValue({ status: "success", blockNumber: 1n });
-
-		await sendCommand("0.1", RECIPIENT, "", { json: true });
-
-		expect(mocks.waitForTransactionReceipt).toHaveBeenCalledWith(
-			expect.objectContaining({ hash: "0xsend" })
-		);
-		expect(mocks.spinner.succeed).toHaveBeenCalledWith("Transfer confirmed");
-		expect(mocks.outputResult).toHaveBeenCalledWith(
-			expect.objectContaining({ txHash: "0xsend" }),
-			{ json: true }
-		);
-		expect(process.exitCode).toBeUndefined();
+		const [transfer] = network.sent;
+		expect(transfer).toMatchObject({ to: FRIEND.toLowerCase(), value: parseEther("0.5") });
+		expect(data).toEqual({
+			amount: "0.5",
+			token: "ETH",
+			recipient: FRIEND,
+			txHash: transfer!.hash,
+			explorer: `https://basescan.org/tx/${transfer!.hash}`,
+			chain: "base",
+		});
+		expect(stderr).toContain("Transfer confirmed");
+		expect(exitCode).toBe(0);
 	});
 
-	it("reports a reverted transfer as a failure and exits non-zero", async () => {
-		mocks.waitForTransactionReceipt.mockResolvedValue({ status: "reverted", blockNumber: 1n });
+	it("sends a token on the chain it is told", async () => {
+		await fibx("send", "2.5", FRIEND, "btc.b", "--chain", "monad");
 
-		await sendCommand("0.1", RECIPIENT, "", { json: true });
-
-		expect(mocks.spinner.succeed).not.toHaveBeenCalledWith("Transfer confirmed");
-		expect(mocks.outputResult).not.toHaveBeenCalled();
-		expect(process.exitCode).toBe(1);
+		const [transfer] = network.sent;
+		expect(transfer!.chain).toBe("monad");
+		expect(decodeFunctionData({ abi: erc20Abi, data: transfer!.data }).args).toEqual([
+			FRIEND,
+			250_000_000n,
+		]);
 	});
 
-	// A timeout says nothing about the outcome; the line must not call it failed.
-	it("labels a transfer with no receipt yet as unconfirmed, not failed", async () => {
-		mocks.waitForTransactionReceipt.mockRejectedValue(
-			new WaitForTransactionReceiptTimeoutError({ hash: "0xsend" })
-		);
+	// `fibx send 100 0x… "$TOKEN"` with TOKEN unset. Without a token this sends
+	// the native coin, so it sent 100 ETH.
+	it.each(["", " "])("sends nothing at all for the token %j", async (token) => {
+		const { data, exitCode } = await fibxJson("send", "1", FRIEND, token);
 
-		await sendCommand("0.1", RECIPIENT, "", { json: true });
+		expect(data).toMatchObject({ error: true, code: ErrorCode.VALIDATION_ERROR });
+		expect(exitCode).toBe(2);
+		expect(network.sent).toEqual([]);
+	});
 
-		expect(mocks.spinner.warn).toHaveBeenCalledWith("Sent, but not confirmed yet");
-		expect(mocks.spinner.fail).not.toHaveBeenCalledWith("Transfer failed");
-		expect(vi.mocked(outputError)).toHaveBeenCalledWith(
-			expect.objectContaining({ code: ErrorCode.TX_UNCONFIRMED }),
-			{ json: true }
-		);
-		expect(process.exitCode).toBe(1);
+	it("sends nothing with --simulate, and says what it would cost", async () => {
+		const { data, exitCode } = await fibxJson("send", "0.5", FRIEND, "--simulate");
+
+		expect(data).toEqual({
+			mode: "SIMULATION (no TX sent)",
+			amount: "0.5 ETH",
+			recipient: FRIEND,
+			estimatedGas: "100000",
+			estimatedFee: "0.0000001 ETH",
+			chain: "base",
+		});
+		expect(exitCode).toBe(0);
+		expect(network.sent).toEqual([]);
+	});
+
+	it("says what is missing when the wallet cannot pay for it", async () => {
+		network.on("eth_estimateGas", () => {
+			throw new RpcFailure(3, "execution reverted: ERC20: transfer amount exceeds balance");
+		});
+
+		const { stdout, stderr, exitCode } = await fibx("send", "5", FRIEND, "USDC");
+
+		expect(stderr).toContain("[INSUFFICIENT_FUNDS] The token balance does not cover it.");
+		expect(stdout).toBe("");
+		expect(exitCode).toBe(1);
 	});
 });

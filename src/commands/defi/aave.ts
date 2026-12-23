@@ -1,406 +1,265 @@
 import chalk from "chalk";
-import { AaveService } from "../../services/defi/aave.js";
-import { getChainConfig, type ChainConfig } from "../../services/chain/constants.js";
-import { AUTH_HINT } from "../../services/auth/session.js";
-import { resolveToken, type Token } from "../../services/fibrous/tokens.js";
 import type { Address } from "viem";
+import { describePreview, SIMULATION } from "../../services/chain/simulate.js";
 import {
-	HEALTH_FACTOR_WARNING_THRESHOLD,
-	HEALTH_FACTOR_CRITICAL_THRESHOLD,
-} from "../../services/defi/constants.js";
-import { createSpinner, outputResult, formatResult, outputError } from "../../lib/format.js";
-import { ErrorCode, FibxError } from "../../lib/errors.js";
-import { isUnconfirmed } from "../../services/chain/receipt.js";
-import { validateAmount } from "../../lib/validation.js";
+	executeAave,
+	STEP_LABEL,
+	validateAaveAmount,
+	type AaveAction,
+	type AaveOutcome,
+	type AaveProgress,
+} from "../../services/defi/aave.js";
+import { describeMarkets, describeOutcome, describePosition } from "../../services/defi/json.js";
+import { getAaveMarkets, type AaveMarket } from "../../services/defi/markets.js";
+import { getOwnAavePosition, type AavePosition } from "../../services/defi/position.js";
 import { MINT } from "../../lib/brand.js";
+import { runCommand } from "../../lib/cli-helpers.js";
+import { ErrorCode, FibxError } from "../../lib/errors.js";
+import {
+	formatPercent,
+	formatResult,
+	formatTable,
+	outputResult,
+	warn,
+	type GlobalOptions,
+	type Spinner,
+} from "../../lib/format.js";
+import { formatCompact, formatTokens, formatUsd, paintHealthFactor } from "./format.js";
 
-interface GlobalOptions {
-	json?: boolean;
-	chain?: string;
+export interface AaveOptions extends GlobalOptions {
 	simulate?: boolean;
+	acceptRisk?: boolean;
 }
 
-type AaveWrite = "supply" | "borrow" | "repay" | "withdraw";
+const ACTIONS: readonly string[] = ["supply", "borrow", "repay", "withdraw"];
+const isAction = (name: string): name is AaveAction => ACTIONS.includes(name);
 
-export const aaveCommand = async (
+/** Throws, before anything starts, for a command line that makes no sense. */
+export async function aaveCommand(
 	action: string,
-	amount: string,
-	tokenSymbol: string,
-	opts: GlobalOptions
-) => {
-	const spinner = createSpinner("Initializing Aave service...").start();
-
-	try {
-		const chainConfig = getChainConfig("base");
-
-		const aave = new AaveService(chainConfig);
-
-		// Markets need no wallet, so a session that cannot produce one is not
-		// fatal yet — but status and every write must report why, not claim
-		// there is no session. `fibx aave supply` with a damaged key file said
-		// "No active session found" while swap_tokens named the real error.
-		const walletError = await attemptSessionLogin(aave, chainConfig);
-
-		const userAddress = aave.getAccountAddress();
-
-		if (action === "status") {
-			if (!userAddress) {
-				if (walletError) throw walletError;
-				throw new FibxError(
-					ErrorCode.NOT_AUTHENTICATED,
-					`No wallet connected. ${AUTH_HINT}`
-				);
-			}
-			await handleStatus(aave, userAddress, opts, spinner);
-			return;
-		}
-
-		if (action === "markets") {
-			await handleMarkets(aave, opts, spinner);
-			return;
-		}
-
-		// Write operations require an active wallet session
-		if (!userAddress) {
-			if (walletError) throw walletError;
-			throw new FibxError(ErrorCode.NOT_AUTHENTICATED, `No active session. ${AUTH_HINT}`);
-		}
-
-		if (!isWrite(action)) {
-			throw new FibxError(
-				ErrorCode.VALIDATION_ERROR,
-				`Unknown action: ${action}. Available actions: status, markets, supply, borrow, repay, withdraw.`
-			);
-		}
-
-		if (!tokenSymbol) {
-			throw new FibxError(
-				ErrorCode.VALIDATION_ERROR,
-				`Token is required for action: ${action}`
-			);
-		}
-		if (!amount) {
-			throw new FibxError(
-				ErrorCode.VALIDATION_ERROR,
-				`Amount is required for action: ${action}`
-			);
-		}
-
-		const isMax = amount === "-1" || amount.toLowerCase() === "max";
-		if (isMax && action !== "repay" && action !== "withdraw") {
-			throw new Error("'max' is only supported for repay and withdraw.");
-		}
-		if (!isMax) {
-			validateAmount(amount);
-		}
-
-		spinner.text = `Resolving token ${tokenSymbol}...`;
-		let token = await resolveToken(tokenSymbol, chainConfig);
-		const isNativeETH =
-			token.address.toLowerCase() === chainConfig.nativeTokenAddress.toLowerCase();
-
-		if (isNativeETH) {
-			token = {
-				...token,
-				address: chainConfig.wrappedNativeAddress as Address,
-				symbol: "WETH",
-				name: "Wrapped Ether",
-			};
-		}
-
-		if (opts.simulate) {
-			const displayAmount = isMax ? "MAX" : amount;
-			const displayToken = isNativeETH
-				? action === "withdraw"
-					? `${chainConfig.nativeSymbol} (auto-unwrapped)`
-					: action === "borrow"
-						? token.symbol
-						: `${chainConfig.nativeSymbol} (auto-wrapped)`
-				: token.symbol;
-
-			spinner.succeed("Preview ready — no transaction sent");
-			outputResult(
-				{
-					mode: "PREVIEW (no TX sent)",
-					action: action.charAt(0).toUpperCase() + action.slice(1),
-					amount: displayAmount,
-					token: displayToken,
-					chain: "base",
-					note: "Request only; no on-chain validation, simulation, or transaction was performed",
-				},
-				{ json: !!opts.json }
-			);
-			return;
-		}
-
-		spinner.text = "Interacting with Aave Protocol...";
-
-		switch (action) {
-			case "supply":
-				await handleSupply(aave, token, amount, spinner, opts);
-				break;
-			case "borrow":
-				await handleBorrow(aave, token, amount, spinner, opts);
-				break;
-			case "repay":
-				await handleRepay(aave, token, amount, spinner, opts);
-				break;
-			case "withdraw":
-				await handleWithdraw(aave, token, amount, spinner, opts, isNativeETH);
-				break;
-		}
-	} catch (error) {
-		// Sent without a receipt yet may still succeed; the error carries the hash.
-		if (isUnconfirmed(error)) spinner.warn("Sent, but not confirmed yet");
-		else spinner.fail("Aave operation failed");
-		outputError(error, { json: !!opts.json });
-	}
-};
-
-function isWrite(action: string): action is AaveWrite {
-	return ["supply", "borrow", "repay", "withdraw"].includes(action);
-}
-
-function getExplorerLink(txHash: string): string | undefined {
-	const chain = getChainConfig("base");
-	const baseUrl = chain.viemChain.blockExplorers?.default.url;
-	return baseUrl ? `${baseUrl}/tx/${txHash}` : undefined;
-}
-
-/** Connects the session's wallet if there is one; returns why it could not, if it failed. */
-async function attemptSessionLogin(
-	aave: AaveService,
-	chainConfig: ChainConfig
-): Promise<unknown | undefined> {
-	const { loadSession } = await import("../../services/auth/session.js");
-	const { getWalletClient, managesOwnNonce } = await import("../../services/chain/client.js");
-
-	const session = loadSession();
-	if (!session) return undefined;
-	try {
-		const walletClient = await getWalletClient(session, chainConfig);
-		aave.setWalletClient(walletClient, { managesOwnNonce: managesOwnNonce(session) });
-		return undefined;
-	} catch (error) {
-		return error;
-	}
-}
-
-async function handleStatus(
-	aave: AaveService,
-	userAddress: Address,
-	opts: GlobalOptions,
-	spinner: ReturnType<typeof createSpinner>
-) {
-	spinner.text = `Fetching Aave V3 data for ${userAddress.slice(0, 6)}...${userAddress.slice(-4)}...`;
-	const data = await aave.getUserAccountData(userAddress);
-	spinner.succeed("Position loaded");
-
-	const hf = parseFloat(data.healthFactor);
-	let hfColor = chalk.green;
-	if (hf < HEALTH_FACTOR_CRITICAL_THRESHOLD) hfColor = chalk.red;
-	else if (hf < HEALTH_FACTOR_WARNING_THRESHOLD) hfColor = chalk.yellow;
-	const hfDisplay = hf > 100 ? "Safe (>100)" : hf.toFixed(2);
-
-	if (opts.json) {
-		outputResult(data as unknown as Record<string, unknown>, { json: true });
-		return;
-	}
-
-	console.log(chalk.bold.hex(MINT)("\n  Aave V3 Position (Base)\n"));
-	console.log(
-		formatResult({
-			healthFactor: hfColor(hfDisplay),
-			collateral: `$${parseFloat(data.totalCollateralUSD).toFixed(2)}`,
-			debt: `$${parseFloat(data.totalDebtUSD).toFixed(2)}`,
-			availableBorrow: `$${parseFloat(data.availableBorrowsUSD).toFixed(2)}`,
-		})
-	);
-	console.log();
-}
-
-// Format large numbers compactly
-const fmtNum = (s: string): string => {
-	const n = parseFloat(s);
-	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-	if (n >= 1_000) return `${(n / 1_000).toFixed(2)}K`;
-	return n.toFixed(2);
-};
-
-async function handleMarkets(
-	aave: AaveService,
-	opts: GlobalOptions,
-	spinner: ReturnType<typeof createSpinner>
-) {
-	spinner.text = "Fetching Aave V3 markets...";
-	const markets = await aave.getMarkets();
-	spinner.succeed(`Found ${markets.length} active markets`);
-
-	if (opts.json) {
-		outputResult(markets as unknown as Record<string, unknown>, { json: true });
-		return;
-	}
-
-	console.log(chalk.bold.hex(MINT)("\n  Aave V3 Markets on Base\n"));
-
-	// Table header
-	const header = [
-		"Token".padEnd(10),
-		"Supply APY".padEnd(12),
-		"Borrow APY".padEnd(12),
-		"Total Supply".padEnd(18),
-		"Total Borrow".padEnd(18),
-		"LTV".padEnd(8),
-	].join("  ");
-	console.log(chalk.dim(`  ${header}`));
-	console.log(chalk.dim(`  ${"─".repeat(header.length)}`));
-
-	for (const m of markets) {
-		const frozen = m.isFrozen ? chalk.yellow(" ❄") : "";
-		const supplyColor = chalk.green;
-		const borrowVal = parseFloat(m.borrowAPY);
-		const borrowColor = borrowVal > 10 ? chalk.red : borrowVal > 5 ? chalk.yellow : chalk.white;
-
-		const row = [
-			chalk.white.bold(m.symbol.padEnd(10)),
-			supplyColor(m.supplyAPY.padEnd(12)),
-			borrowColor(m.borrowAPY.padEnd(12)),
-			chalk.dim(fmtNum(m.totalSupply).padEnd(18)),
-			chalk.dim(fmtNum(m.totalBorrow).padEnd(18)),
-			chalk.white(m.ltv.padEnd(8)),
-		].join("  ");
-
-		console.log(`  ${row}${frozen}`);
-	}
-
-	console.log();
-}
-
-async function handleSupply(
-	aave: AaveService,
-	token: Token,
-	amount: string,
-	spinner: ReturnType<typeof createSpinner>,
-	opts: GlobalOptions
-) {
-	const txHash = await aave.supplyWithAutoWrap(token.address as Address, amount, (status) => {
-		spinner.text = status;
-	});
-
-	spinner.succeed("Supply confirmed");
-
-	const explorer = getExplorerLink(txHash);
-	outputResult(
-		{
-			action: "Supply",
-			amount,
-			token: token.symbol,
-			txHash,
-			...(explorer ? { explorer } : {}),
-			chain: "base",
-		},
-		{ json: !!opts.json }
-	);
-}
-
-async function handleBorrow(
-	aave: AaveService,
-	token: Token,
-	amount: string,
-	spinner: ReturnType<typeof createSpinner>,
-	opts: GlobalOptions
-) {
-	spinner.text = "Signaling Aave Borrow...";
-	const tx = await aave.borrow(token.address as Address, amount);
-	spinner.succeed("Borrow confirmed");
-
-	const explorer = getExplorerLink(tx);
-	outputResult(
-		{
-			action: "Borrow",
-			amount,
-			token: token.symbol,
-			txHash: tx,
-			...(explorer ? { explorer } : {}),
-			chain: "base",
-		},
-		{ json: !!opts.json }
-	);
-}
-
-async function handleRepay(
-	aave: AaveService,
-	token: Token,
-	amount: string,
-	spinner: ReturnType<typeof createSpinner>,
-	opts: GlobalOptions
-) {
-	const txHash = await aave.repayWithAutoWrap(token.address as Address, amount, (status) => {
-		spinner.text = status;
-	});
-
-	const displayAmount = amount === "-1" || amount.toLowerCase() === "max" ? "MAX" : amount;
-
-	if (txHash === null) {
-		spinner.succeed("Nothing to repay");
-		outputResult(
-			{
-				action: "Repay",
-				amount: displayAmount,
-				token: token.symbol,
-				status: "No transaction sent — debt was already cleared",
-				chain: "base",
+	amount: string | undefined,
+	token: string | undefined,
+	opts: AaveOptions
+): Promise<void> {
+	assertBase(opts.chain);
+	if (action === "status") {
+		await runCommand(
+			{ doing: "Reading the Aave position...", failed: "Could not read the Aave position" },
+			getOwnAavePosition,
+			({ wallet, position }) => {
+				if (opts.json) outputResult(describePosition(wallet, position), opts);
+				else printPosition(wallet, position);
 			},
-			{ json: !!opts.json }
+			opts
 		);
 		return;
 	}
 
-	spinner.succeed("Repay confirmed");
+	if (action === "markets") {
+		await runCommand(
+			{ doing: "Reading the Aave markets...", failed: "Could not read the Aave markets" },
+			getAaveMarkets,
+			(markets) => {
+				if (opts.json) console.log(JSON.stringify(describeMarkets(markets), null, 2));
+				else printMarkets(markets);
+			},
+			opts
+		);
+		return;
+	}
 
-	const explorer = getExplorerLink(txHash);
-	outputResult(
-		{
-			action: "Repay",
-			amount: displayAmount,
-			token: token.symbol,
-			txHash,
-			...(explorer ? { explorer } : {}),
-			chain: "base",
+	const request = parseRequest(action, amount, token);
+	await runCommand(
+		{ doing: "Reading the Aave market...", failed: "Aave operation failed" },
+		async (spinner) => {
+			const outcome = await executeAave({
+				...request,
+				simulate: opts.simulate,
+				acceptRisk: opts.acceptRisk,
+				onProgress: (event) => showProgress(spinner, event),
+			});
+			spinner.succeed(
+				outcome.simulated
+					? "Simulation complete"
+					: `${STEP_LABEL[outcome.action]} confirmed`
+			);
+			return outcome;
 		},
-		{ json: !!opts.json }
+		(outcome) => {
+			if (opts.json) outputResult(describeOutcome(outcome), opts);
+			else printOutcome(outcome);
+		},
+		opts
 	);
 }
 
-async function handleWithdraw(
-	aave: AaveService,
-	token: Token,
-	amount: string,
-	spinner: ReturnType<typeof createSpinner>,
-	opts: GlobalOptions,
-	isNativeETH: boolean = false
-) {
-	const txHash = await aave.withdrawWithAutoUnwrap(
-		token.address as Address,
-		amount,
-		isNativeETH,
-		(status) => {
-			spinner.text = status;
-		}
+/** `--chain monad` used to be ignored, and the money moved on Base. */
+function assertBase(chain: string): void {
+	if (chain.toLowerCase() === "base") return;
+	throw new FibxError(
+		ErrorCode.UNSUPPORTED_CHAIN,
+		`FibX works with Aave on Base only, not on ${chain}. Leave --chain out, or make it base.`
 	);
+}
 
-	spinner.succeed("Withdraw confirmed");
+function parseRequest(
+	action: string,
+	amount: string | undefined,
+	token: string | undefined
+): { action: AaveAction; amount: string; token: string } {
+	if (!isAction(action)) {
+		throw new FibxError(
+			ErrorCode.VALIDATION_ERROR,
+			`Unknown action: ${action}. Use status, markets, ${ACTIONS.join(", ")}.`
+		);
+	}
+	if (!amount || !token) {
+		throw new FibxError(
+			ErrorCode.VALIDATION_ERROR,
+			`Say how much of which token, like \`fibx aave ${action} 100 USDC\`.`
+		);
+	}
+	validateAaveAmount(action, amount);
+	return { action, amount, token };
+}
 
-	const explorer = getExplorerLink(txHash);
+function showProgress(spinner: Spinner, event: AaveProgress): void {
+	switch (event.stage) {
+		case "reading":
+			return;
+		case "checking":
+			spinner.text = "Checking every step before signing...";
+			return;
+		case "signing":
+			spinner.text = `Sending the ${STEP_LABEL[event.step].toLowerCase()}...`;
+			return;
+		case "sent": {
+			// On stderr and at once: a run that is killed while it waits has to
+			// leave the hash behind, or it gets repeated.
+			const what = STEP_LABEL[event.step];
+			spinner.info(`${what} sent: ${event.hash}`);
+			spinner.start(`Waiting for the ${what.toLowerCase()} to confirm...`);
+			return;
+		}
+	}
+}
+
+function printOutcome(outcome: AaveOutcome): void {
+	const { chain, symbol, wrapped, unwrapped, healthFactorBefore, healthFactorAfter } = outcome;
+	const coin = chain.nativeSymbol;
+	const indebted = healthFactorBefore !== null || healthFactorAfter !== null;
 	outputResult(
 		{
-			action: "Withdraw",
-			amount,
-			token: isNativeETH ? "ETH (unwrapped)" : token.symbol,
-			txHash,
-			...(explorer ? { explorer } : {}),
-			chain: "base",
+			mode: outcome.simulated ? SIMULATION : undefined,
+			action: STEP_LABEL[outcome.action],
+			amount: `${outcome.amount} ${symbol}`,
+			wrapped: wrapped && `${wrapped} ${coin} into ${symbol}`,
+			unwrapped: unwrapped && `${unwrapped} ${symbol} into ${coin}`,
+			healthFactor: indebted
+				? `${paintHealthFactor(healthFactorBefore)} → ${paintHealthFactor(healthFactorAfter)}`
+				: undefined,
+			steps: outcome.steps.map(({ step }) => step).join(", "),
+			...(outcome.simulated
+				? describePreview(outcome, chain)
+				: { txHash: outcome.hash, explorer: outcome.explorer }),
+			chain: chain.name,
 		},
-		{ json: !!opts.json }
+		{ json: false }
 	);
+	if (!outcome.simulated && outcome.note) console.log(`\n  ${outcome.note}`);
+	if (outcome.warning) console.log(`\n${warn(outcome.warning)}`);
+}
+
+function printPosition(wallet: Address, position: AavePosition): void {
+	const { supplies, borrows } = position;
+	console.log(chalk.bold.hex(MINT)("\n  Aave V3 on Base"));
+	console.log(chalk.dim(`  ${wallet}\n`));
+	if (supplies.length === 0 && borrows.length === 0) {
+		console.log("  Nothing supplied and nothing borrowed.\n");
+		return;
+	}
+
+	console.log(
+		formatResult({
+			healthFactor: paintHealthFactor(position.healthFactor),
+			supplied: formatUsd(position.suppliedUsd),
+			collateral: formatUsd(position.collateralUsd),
+			borrowed: formatUsd(position.borrowedUsd),
+			net: formatUsd(position.netUsd),
+			availableBorrow: formatUsd(position.availableBorrowsUsd),
+			ltv: formatPercent(position.ltv * 100),
+			liquidationThreshold: formatPercent(position.liquidationThreshold * 100),
+		})
+	);
+	if (supplies.length > 0) {
+		console.log(
+			`\n${formatTable(
+				["Supplied", "Amount", "Value", "Collateral"],
+				supplies.map(({ symbol, amount, usd, usedAsCollateral }) => [
+					symbol,
+					formatTokens(amount),
+					formatUsd(usd),
+					usedAsCollateral ? "yes" : "no",
+				])
+			)}`
+		);
+	}
+	if (borrows.length > 0) {
+		console.log(
+			`\n${formatTable(
+				["Borrowed", "Amount", "Value"],
+				borrows.map(({ symbol, amount, usd }) => [
+					symbol,
+					formatTokens(amount),
+					formatUsd(usd),
+				])
+			)}`
+		);
+	}
+	console.log();
+}
+
+function printMarkets(markets: readonly AaveMarket[]): void {
+	console.log(chalk.bold.hex(MINT)("\n  Aave V3 markets on Base\n"));
+	console.log(
+		formatTable(
+			[
+				"Token",
+				"Supply APY",
+				"Borrow APY",
+				"Supplied",
+				"Borrowed",
+				"Available",
+				"LTV",
+				"Liq. at",
+				"",
+			],
+			markets.map((market) => [
+				market.symbol,
+				formatPercent(market.supplyApy),
+				market.borrowingEnabled ? formatPercent(market.borrowApy) : "—",
+				formatCompact(market.totalSupply),
+				formatCompact(market.totalBorrow),
+				formatCompact(market.availableLiquidity),
+				formatPercent(market.ltv * 100),
+				formatPercent(market.liquidationThreshold * 100),
+				noteOn(market),
+			])
+		)
+	);
+	console.log(
+		chalk.dim(
+			"\n  Amounts are in tokens. — cannot be borrowed. An LTV of 0% earns interest and backs no borrowing.\n"
+		)
+	);
+}
+
+/** Why a supply or a borrow would be turned down, where the figures alone do not show it. */
+function noteOn({ frozen, paused, supplyCap, totalSupply }: AaveMarket): string {
+	if (paused) return "paused";
+	if (frozen) return "frozen";
+	// Interest and the treasury's share count towards the cap as well, so a
+	// market within a thousandth of it is full in practice.
+	if (supplyCap !== null && Number(totalSupply) >= supplyCap * 0.999) return "supply cap reached";
+	return "";
 }

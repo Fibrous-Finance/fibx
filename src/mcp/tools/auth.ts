@@ -1,133 +1,139 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { renderQrDataUri } from "../../services/walletconnect/qr.js";
+import { fromClient } from "../consent.js";
 import {
-	handleGetAuthStatus,
 	handleConfigAction,
 	handleConnectWallet,
+	handleGetAuthStatus,
 	handleGetConnectStatus,
 	handleLogout,
+	type ConfigArgs,
 } from "../handlers/auth.js";
-import { withErrorHandling } from "./error-handling.js";
+import { asTool } from "./as-tool.js";
 import { ChainEnum } from "./schemas.js";
-import { jsonResult } from "../handlers/utils.js";
 
-export function registerAuthAndConfigTools(server: McpServer): number {
-	// Headless: no host renders this from a resource. open_fibx composes the
-	// same handler into the app's snapshot, so a host with UI shows auth
-	// status there instead of a standalone panel.
-	server.registerTool(
-		"get_auth_status",
-		{
-			title: "Check Auth & Fibrous Status",
-			description:
-				"Check authentication status and Fibrous API health. open_fibx already returns this as its auth field; call this on its own only when you need the session state and nothing else, or before a transactional tool you are calling yourself.",
-			inputSchema: {
-				chain: ChainEnum.default("base").describe(
-					"Target chain to check Fibrous health for"
-				),
+export function registerAuthTools(server: McpServer): RegisteredTool[] {
+	return [
+		server.registerTool(
+			"get_auth_status",
+			{
+				title: "Check Session",
+				description:
+					"Which wallet FibX signs with, how it signs, and whether the Fibrous API answers. " +
+					"`requiresApprovalPerTransaction: true` means the user approves each transaction on their phone. " +
+					"`sessionExpired: true` means the user has to log in again before anything can be signed. " +
+					"open_fibx already carries this as its `auth` field.",
+				inputSchema: {
+					chain: ChainEnum.default("base").describe(
+						"Chain whose Fibrous API to check. The wallet is the same on all of them"
+					),
+				},
+				annotations: {
+					title: "Check Session",
+					readOnlyHint: true,
+					destructiveHint: false,
+					idempotentHint: true,
+					openWorldHint: true,
+				},
 			},
-			annotations: {
-				title: "Auth & Health Check",
-				readOnlyHint: true,
-				destructiveHint: false,
-				openWorldHint: true,
-			},
-		},
-		withErrorHandling(handleGetAuthStatus)
-	);
+			asTool(handleGetAuthStatus)
+		),
 
-	server.registerTool(
-		"config_action",
-		{
-			title: "Manage RPC Configuration",
-			description:
-				"View and modify fibx RPC configuration. Use 'set-rpc' to set a custom RPC URL for a chain (helps avoid rate limits), 'get-rpc' to view the current RPC for a chain, 'reset-rpc' to reset a chain's RPC to default (omit chain to reset all), or 'list' to show all custom RPC settings.",
-			inputSchema: {
-				action: z
-					.enum(["set-rpc", "get-rpc", "reset-rpc", "list"])
-					.describe("Config action to perform"),
-				chain: ChainEnum.optional().describe(
-					"Target chain (required for set-rpc and get-rpc)"
-				),
-				url: z.string().optional().describe("RPC URL to set (required for set-rpc)"),
-			},
-			annotations: {
+		server.registerTool(
+			"config_action",
+			{
 				title: "RPC Configuration",
-				readOnlyHint: false,
-				destructiveHint: false,
-				openWorldHint: false,
+				description:
+					"Read or change the RPC endpoint FibX uses for a chain. `list` and `get-rpc` read. `reset-rpc` goes back to the " +
+					"built-in endpoints. `set-rpc` asks the user first, because balances, fees and transaction outcomes are " +
+					"whatever that endpoint says; it must be HTTPS and serve the right chain. FibX already falls over between " +
+					"several public endpoints, so a rate limit is rarely a reason to set one.",
+				inputSchema: {
+					action: z.enum(["list", "get-rpc", "reset-rpc", "set-rpc"]),
+					chain: ChainEnum.optional().describe(
+						"Required for get-rpc and set-rpc. reset-rpc without it resets every chain"
+					),
+					url: z.string().max(2_000).optional().describe("Endpoint URL, for set-rpc"),
+				},
+				annotations: {
+					title: "RPC Configuration",
+					readOnlyHint: false,
+					// It replaces whatever endpoint the user chose.
+					destructiveHint: true,
+					idempotentHint: true,
+					openWorldHint: true,
+				},
 			},
-		},
-		withErrorHandling(handleConfigAction)
-	);
+			asTool((args: ConfigArgs, { signal }) =>
+				handleConfigAction(args, fromClient(server, signal))
+			)
+		),
 
-	server.registerTool(
-		"connect_wallet",
-		{
-			title: "Connect an External Wallet",
-			description:
-				"Start a WalletConnect pairing so the user can sign with their own wallet " +
-				"(MetaMask, Rabby, Rainbow, Phantom). Returns a URI and a QR image immediately — " +
-				"show the QR to the user, then poll get_connect_status until it reports connected.",
-			inputSchema: {},
-			annotations: {
-				title: "Connect Wallet",
-				// Not read-only: on approval this writes a brand-new session and
-				// discards whatever was there, a Privy login or an imported
-				// private key included. Hosts key auto-approval off
-				// readOnlyHint, so claiming it would let a pairing replace a
-				// session without anyone being asked. Not destructive either —
-				// nothing on chain moves — and it reaches the relay, so the
-				// world is open.
-				readOnlyHint: false,
-				destructiveHint: false,
-				openWorldHint: true,
+		server.registerTool(
+			"connect_wallet",
+			{
+				title: "Connect a Wallet",
+				description:
+					"Start a WalletConnect pairing, so the user signs with their own wallet (MetaMask, Rabby, Rainbow and others). " +
+					"Returns at once with a `wc:` URI and a QR image: show them, then poll get_connect_status with the " +
+					"pairingId until it says connected. Replaces the current session. Never pass the URI to anyone but the user: " +
+					"whoever opens it becomes the wallet FibX reports.",
+				inputSchema: {},
+				annotations: {
+					title: "Connect a Wallet",
+					readOnlyHint: false,
+					// On approval this overwrites the session, whichever it was.
+					destructiveHint: true,
+					idempotentHint: false,
+					openWorldHint: true,
+				},
 			},
-		},
-		withErrorHandling(async () => jsonResult(await handleConnectWallet()))
-	);
+			asTool(
+				(_args: object, { signal }) => handleConnectWallet(fromClient(server, signal)),
+				async ({ uri }) => [await renderQrDataUri(uri)]
+			)
+		),
 
-	server.registerTool(
-		"get_connect_status",
-		{
-			title: "Check Wallet Connection",
-			description:
-				"Poll a pairing started by connect_wallet. Returns pending, connected, failed, or unknown.",
-			inputSchema: {
-				pairingId: z.string().describe("The pairingId returned by connect_wallet"),
+		server.registerTool(
+			"get_connect_status",
+			{
+				title: "Check Wallet Pairing",
+				description:
+					"How a pairing started by connect_wallet stands: pending, connected (with the address), failed (with the reason), " +
+					"or unknown when this server did not start it. Poll every few seconds while pending.",
+				inputSchema: {
+					pairingId: z.string().max(100).describe("From connect_wallet"),
+				},
+				annotations: {
+					title: "Check Wallet Pairing",
+					// Reads a map in this process: no session write, no relay round-trip.
+					readOnlyHint: true,
+					destructiveHint: false,
+					idempotentHint: true,
+					openWorldHint: false,
+				},
 			},
-			annotations: {
-				title: "Connection Status",
-				// Reads a process-local map and nothing else: no session write,
-				// no chain call, no relay round-trip.
-				readOnlyHint: true,
-				destructiveHint: false,
-				openWorldHint: false,
-			},
-		},
-		withErrorHandling(async (args: { pairingId: string }) =>
-			jsonResult(await handleGetConnectStatus(args))
-		)
-	);
+			asTool(handleGetConnectStatus)
+		),
 
-	server.registerTool(
-		"logout",
-		{
-			title: "End the Session",
-			description:
-				"Log out: end any WalletConnect pairing and clear the local session. " +
-				"The user will need to authenticate again before signing anything.",
-			inputSchema: {},
-			annotations: {
+		server.registerTool(
+			"logout",
+			{
 				title: "Log Out",
-				// Discards the session and reaches the relay to end the pairing.
-				readOnlyHint: false,
-				destructiveHint: true,
-				openWorldHint: true,
+				description:
+					"End the session on this machine, and the WalletConnect pairing with it. The wallet and its funds are untouched, " +
+					"but an imported private key is deleted for good, which the user is asked about first.",
+				inputSchema: {},
+				annotations: {
+					title: "Log Out",
+					readOnlyHint: false,
+					destructiveHint: true,
+					idempotentHint: true,
+					openWorldHint: true,
+				},
 			},
-		},
-		withErrorHandling(handleLogout)
-	);
-
-	return 5;
+			asTool((_args: object, { signal }) => handleLogout(fromClient(server, signal)))
+		),
+	];
 }

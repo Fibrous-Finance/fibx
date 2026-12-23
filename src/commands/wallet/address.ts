@@ -1,20 +1,11 @@
-import { requireSession } from "../../services/auth/session.js";
-import { outputResult, type OutputOptions } from "../../lib/format.js";
-import { runCommand } from "../../lib/cli-helpers.js";
+import { readableSession } from "../../services/auth/session.js";
+import { outputError, outputResult, type GlobalOptions } from "../../lib/format.js";
 
-export async function addressCommand(opts: OutputOptions): Promise<void> {
-	await runCommand(
-		"Loading wallet...",
-		"Wallet loaded",
-		"Failed to load wallet",
-		async () => {
-			const session = requireSession();
-			return {
-				address: session.walletAddress,
-				walletId: session.walletId ?? "N/A",
-			};
-		},
-		(data) => outputResult(data, opts),
-		opts
-	);
+export function addressCommand(opts: Pick<GlobalOptions, "json">): void {
+	try {
+		const { walletAddress, walletId } = readableSession();
+		outputResult({ address: walletAddress, walletId: walletId ?? "N/A" }, opts);
+	} catch (error) {
+		outputError(error, opts);
+	}
 }

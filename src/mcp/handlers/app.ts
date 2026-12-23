@@ -1,90 +1,112 @@
+import { getChainConfig } from "../../services/chain/constants.js";
+import { findToken, getTokens, PRICE_MAX_AGE_MS } from "../../services/fibrous/tokens.js";
+import { DEFAULT_SLIPPAGE } from "../../lib/config.js";
+import { explainError } from "../../lib/explain-error.js";
 import { handleGetAuthStatus } from "./auth.js";
-import { handleGetBalance } from "./wallet.js";
 import { handleGetPolicy } from "./policy.js";
 import { handleGetQuote } from "./quote.js";
-import { jsonResult, unwrapJson } from "./utils.js";
-import { getTokens, type Token } from "../../services/fibrous/tokens.js";
-import { getChainConfig } from "../../services/chain/constants.js";
-import { DEFAULT_SLIPPAGE } from "../../lib/config.js";
+import { handleGetBalance } from "./wallet.js";
 
-type AuthStatus = { authenticated: boolean; [k: string]: unknown };
-type Balances = { balances: Record<string, string> };
-
-export type OpenFibxArgs = {
+export interface OpenFibxArgs {
 	chain: string;
 	from?: string;
 	to?: string;
 	amount?: string;
 	slippage?: number;
-};
+}
 
 /**
- * One snapshot for the app widget: everything the widget needs to draw itself
- * on first paint, composed from the handlers that already exist.
+ * One snapshot for the app: everything it draws itself from on first paint.
  *
- * Only auth and policy are required. Balances and the quote are attempted
- * and, when they fail, reported as absent — the app must open on a bad token
- * symbol or a slow RPC, because opening is how the user fixes either.
+ * Only the session and the policy are required. Balances and the quote are
+ * attempted and, when they fail, reported as absent: the app must open on a bad
+ * token symbol or a slow RPC, because opening is how the user fixes either.
  */
 export async function handleOpenFibx({ chain, from, to, amount, slippage }: OpenFibxArgs) {
-	const auth = unwrapJson<AuthStatus>(await handleGetAuthStatus({ chain }));
-	const policy = unwrapJson<unknown>(await handleGetPolicy());
+	const config = getChainConfig(chain);
+	const [auth, policy, terms] = await Promise.all([
+		handleGetAuthStatus({ chain }),
+		handleGetPolicy(),
+		resolveTerms({ chain, from, to, amount, slippage }),
+	]);
+	const [balances, quoted] = await Promise.all([
+		auth.authenticated
+			? handleGetBalance({ chain }).then(
+					(result) => result.balances,
+					() => null
+				)
+			: null,
+		terms?.amount ? quote(terms, config.name) : { quote: null, quoteError: null },
+	]);
 
-	let balances: Record<string, string> | null = null;
-	if (auth.authenticated) {
-		try {
-			balances = unwrapJson<Balances>(await handleGetBalance({ chain })).balances;
-		} catch {
-			balances = null;
-		}
-	}
-
-	const terms =
-		from && to && amount ? { from, to, amount, slippage: slippage ?? DEFAULT_SLIPPAGE } : null;
-
-	let quote: unknown = null;
-	let quoteError: string | null = null;
-	if (terms) {
-		try {
-			quote = unwrapJson<unknown>(
-				await handleGetQuote({
-					amount: terms.amount,
-					from_token: terms.from,
-					to_token: terms.to,
-					chain,
-					slippage: terms.slippage,
-				})
-			);
-		} catch (e) {
-			quoteError = e instanceof Error ? e.message : String(e);
-		}
-	}
-
-	return jsonResult({
-		chain: getChainConfig(chain).name,
+	return {
+		asOf: new Date().toISOString(),
+		chain: config.name,
+		native: { symbol: config.nativeSymbol, reserve: config.nativeReserve },
 		auth,
 		balances,
 		policy,
 		terms,
-		quote,
-		quoteError,
-	});
+		...quoted,
+	};
 }
 
-export type TokenInfo = Pick<Token, "symbol" | "name" | "address" | "decimals" | "price">;
+interface Terms {
+	from: string;
+	to: string;
+	amount: string;
+	slippage: number;
+}
 
-/** The chain's token list for the widget's picker. Headless; never bound to UI. */
+/**
+ * The pair as the token list spells it, so "usdc" or an address finds its row
+ * in the balances. One it does not have is passed on as written, for the quote
+ * to explain. Whatever was not said is filled in as the app's empty form has it:
+ * the native coin for USDC, or the other way round.
+ */
+async function resolveTerms(args: OpenFibxArgs): Promise<Terms | null> {
+	const { amount = "", slippage = DEFAULT_SLIPPAGE } = args;
+	if (!args.from && !args.to && !amount) return null;
+	const chain = getChainConfig(args.chain);
+	const tokens = await getTokens(chain).catch(() => []);
+	const symbolOf = (token: string) => {
+		try {
+			return findToken(tokens, token)?.symbol ?? token;
+		} catch {
+			return token;
+		}
+	};
+	const [from, to] = [args.from && symbolOf(args.from), args.to && symbolOf(args.to)];
+	const other = (token: string | undefined) => (token === "USDC" ? chain.nativeSymbol : "USDC");
+	return {
+		from: from || (to === chain.nativeSymbol ? "USDC" : chain.nativeSymbol),
+		to: to || other(from),
+		amount,
+		slippage,
+	};
+}
+
+async function quote({ from, to, amount, slippage }: Terms, chain: string) {
+	try {
+		return {
+			quote: await handleGetQuote({
+				amount,
+				from_token: from,
+				to_token: to,
+				chain,
+				slippage,
+			}),
+			quoteError: null,
+		};
+	} catch (error) {
+		return { quote: null, quoteError: explainError(error) };
+	}
+}
+
 export async function handleListTokens({ chain }: { chain: string }) {
-	const chainConfig = getChainConfig(chain);
-	const map = await getTokens(chainConfig);
-	const tokens: TokenInfo[] = Object.values(map)
-		.map(({ symbol, name, address, decimals, price }) => ({
-			symbol,
-			name,
-			address,
-			decimals,
-			...(price !== undefined ? { price } : {}),
-		}))
-		.sort((a, b) => a.symbol.localeCompare(b.symbol));
-	return jsonResult({ chain: chainConfig.name, tokens });
+	const config = getChainConfig(chain);
+	const tokens = [...(await getTokens(config, PRICE_MAX_AGE_MS))].sort((a, b) =>
+		a.symbol.localeCompare(b.symbol)
+	);
+	return { chain: config.name, tokens };
 }

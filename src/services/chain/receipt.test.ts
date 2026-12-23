@@ -1,62 +1,96 @@
-import { describe, expect, it, vi } from "vitest";
-import { WaitForTransactionReceiptTimeoutError } from "viem";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Hash, PublicClient } from "viem";
 import { ErrorCode } from "../../lib/errors.js";
-import { RECEIPT_TIMEOUT_MS, waitForSuccess } from "./receipt.js";
+import { FakeNetwork } from "../../testing/network.js";
+import { FRIEND, importFreshKey, resetMachine } from "../../testing/wallet.js";
+import { requireSession } from "../auth/session.js";
+import { getChainConfig } from "./constants.js";
+import { waitForSuccess } from "./receipt.js";
+import { getPublicClient } from "./rpc.js";
+import { createSigner } from "./signer.js";
 
-const HASH = "0xabc0000000000000000000000000000000000000000000000000000000000001";
+let network: FakeNetwork;
 
-function clientReturning(result: unknown) {
-	const waitForTransactionReceipt = vi.fn(async () => {
-		if (result instanceof Error) throw result;
-		return result;
-	});
-	// Only the method waitForSuccess calls; the rest of a PublicClient is noise.
-	const client = { waitForTransactionReceipt } as never;
-	return { client, waitForTransactionReceipt };
+beforeEach(() => {
+	resetMachine();
+	importFreshKey();
+	network = new FakeNetwork().install();
+});
+
+const BASE = getChainConfig("base");
+
+async function sent(): Promise<Hash> {
+	const signer = await createSigner(requireSession(), BASE);
+	return signer.send({ to: FRIEND, value: 1n });
 }
 
 describe("waitForSuccess", () => {
-	it("returns a successful receipt, with the timeout bounded", async () => {
-		const { client, waitForTransactionReceipt } = clientReturning({
-			status: "success",
-			blockNumber: 7n,
-		});
+	it("returns the receipt of a transaction that succeeded", async () => {
+		const hash = await sent();
 
-		await expect(waitForSuccess(client, HASH, "Swap")).resolves.toMatchObject({
+		await expect(waitForSuccess(BASE, hash, "Swap")).resolves.toMatchObject({
 			status: "success",
-		});
-		expect(waitForTransactionReceipt).toHaveBeenCalledWith({
-			hash: HASH,
-			confirmations: 1,
-			timeout: RECEIPT_TIMEOUT_MS,
+			transactionHash: hash,
 		});
 	});
 
 	// viem resolves for a reverted transaction; the status is only a field.
-	it("fails a reverted receipt with TX_REVERTED and the hash", async () => {
-		const { client } = clientReturning({ status: "reverted", blockNumber: 7n });
-		const attempt = waitForSuccess(client, HASH, "Swap");
+	it("fails for one that reverted", async () => {
+		network.outcome = () => "reverted";
+		const hash = await sent();
 
-		await expect(attempt).rejects.toMatchObject({
+		await expect(waitForSuccess(BASE, hash, "Swap")).rejects.toMatchObject({
 			code: ErrorCode.TX_REVERTED,
-			details: { txHash: HASH, blockNumber: "7" },
+			details: { txHash: hash, blockNumber: "1" },
 		});
-		await expect(attempt).rejects.toThrow(`Swap transaction ${HASH} reverted in block 7`);
+	});
+});
+
+const HASH = `0x${"a".repeat(64)}` as const;
+const OTHER = `0x${"b".repeat(64)}` as const;
+
+type Wait = PublicClient["waitForTransactionReceipt"];
+const viemSays = (wait: (options: Parameters<Wait>[0]) => unknown) =>
+	vi.spyOn(getPublicClient(BASE), "waitForTransactionReceipt").mockImplementation(wait as Wait);
+afterEach(() => void vi.restoreAllMocks());
+
+describe("waitForSuccess when the transaction was not left alone", () => {
+	const replaced = (reason: "repriced" | "replaced" | "cancelled") =>
+		viemSays(async ({ onReplaced }) => {
+			onReplaced?.({ reason, transaction: { hash: OTHER } } as never);
+			return { status: "success", transactionHash: OTHER, blockNumber: 1n };
+		});
+
+	// The receipt is of the transaction that landed, so a caller that prints the
+	// hash it sent points at one that never will.
+	it("returns the receipt of a sped-up one, under its new hash", async () => {
+		replaced("repriced");
+
+		await expect(waitForSuccess(BASE, HASH, "Swap")).resolves.toMatchObject({
+			transactionHash: OTHER,
+		});
 	});
 
-	it("reports a timeout as unconfirmed, not as either outcome", async () => {
-		const { client } = clientReturning(
-			new WaitForTransactionReceiptTimeoutError({ hash: HASH })
-		);
-		const attempt = waitForSuccess(client, HASH, "Transfer");
+	// viem resolves for these too, with the replacement's successful receipt.
+	it.each(["cancelled", "replaced"] as const)("fails for one that was %s", async (reason) => {
+		replaced(reason);
 
-		await expect(attempt).rejects.toMatchObject({ code: ErrorCode.TX_UNCONFIRMED });
-		await expect(attempt).rejects.toThrow(/may still confirm or revert/);
+		await expect(waitForSuccess(BASE, HASH, "Swap")).rejects.toMatchObject({
+			code: ErrorCode.TX_REPLACED,
+			details: { txHash: HASH, replacedBy: OTHER },
+		});
 	});
+});
 
-	it("passes any other failure through", async () => {
-		const { client } = clientReturning(new Error("rpc down"));
+describe("waitForSuccess when it cannot find out", () => {
+	// "Rate limited, please retry" would be read as "send it again".
+	it.each(["timed out", "HTTP 429"])("says so for %s, with the hash", async (problem) => {
+		viemSays(() => Promise.reject(new Error(problem)));
 
-		await expect(waitForSuccess(client, HASH, "Swap")).rejects.toThrow("rpc down");
+		await expect(waitForSuccess(BASE, HASH, "Transfer")).rejects.toMatchObject({
+			code: ErrorCode.TX_UNCONFIRMED,
+			details: { txHash: HASH },
+			message: expect.stringContaining("may still confirm or revert"),
+		});
 	});
 });

@@ -1,49 +1,33 @@
 import input from "@inquirer/input";
 import select, { Separator } from "@inquirer/select";
 import chalk from "chalk";
-import { formatError, type OutputOptions } from "../../lib/format.js";
-import { loadSession } from "../../services/auth/session.js";
+import { ErrorCode, FibxError } from "../../lib/errors.js";
+import { explainError } from "../../lib/explain-error.js";
+import { outputError, type GlobalOptions } from "../../lib/format.js";
+import { isSessionExpired, loadSession, type Session } from "../../services/auth/session.js";
 
-export type Route = "connect" | "privy" | "import" | "explain" | "cancel";
-
-/**
- * Pure so the routing is testable without driving a prompt.
- *
- * Anything unrecognised routes to the explanation rather than to a path: this
- * command hands someone their signing setup, and guessing at that is worse than
- * saying what the options are.
- */
-export function routeChoice(choice: string): Route {
-	if (choice === "1") return "connect";
-	if (choice === "2") return "privy";
-	if (choice === "3") return "import";
-	if (choice === "cancel") return "cancel";
-	return "explain";
-}
-
-/** Exported so a test can check that every choice routes somewhere real. */
-export const SIGNING_PROMPT = {
+const SIGNING_PROMPT = {
 	message: "How should FibX sign?",
 	choices: [
 		{
 			name: "Connect a wallet I already have",
-			value: "1",
+			value: "connect",
 			description: "Keys stay in your wallet. Every transaction goes to your phone.",
 		},
 		{
 			name: "Create a wallet FibX can use on its own",
-			value: "2",
+			value: "privy",
 			description: "Held by Privy, bounded by its policy. Works while you are away.",
 		},
 		{
 			name: "Import a private key onto this machine",
-			value: "3",
+			value: "import",
 			description: "Fully unattended. Nothing bounds it until you set `fibx policy`.",
 		},
 		new Separator(),
 		{
 			name: "None of these — I want my own wallet AND unattended operation",
-			value: "?",
+			value: "explain",
 			description: "Explains why that combination is not available yet.",
 		},
 		{
@@ -52,7 +36,7 @@ export const SIGNING_PROMPT = {
 			description: "Leave the current signing setup alone.",
 		},
 	],
-};
+} as const;
 
 const EXPLANATION = `
   You want to keep your own wallet AND have FibX act while you are away.
@@ -73,40 +57,41 @@ const EXPLANATION = `
     limits yourself with \`fibx policy\`.
 `;
 
+const KINDS: Record<Session["type"], string> = {
+	walletconnect: "your own wallet, over WalletConnect",
+	"private-key": "a private key on this machine",
+	privy: "a Privy wallet",
+};
+
 /**
  * What is signing today, so the reader knows what a choice would replace.
  * Silent when there is no session — a first run has nothing to warn about.
  */
 function describeCurrentSetup(): string | null {
-	const session = loadSession();
+	let session: Session | null;
+	try {
+		session = loadSession();
+	} catch (error) {
+		// Signing in again is the way out of a damaged file, so go on to the menu.
+		return `  ${explainError(error).message}\n`;
+	}
 	if (!session) return null;
 
-	const kind =
-		session.type === "walletconnect"
-			? "your own wallet, over WalletConnect"
-			: session.type === "private-key"
-				? "a private key on this machine"
-				: "a Privy wallet";
-
+	const kind = KINDS[session.type];
 	return (
-		`  Signing now: ${kind}\n` +
+		`  ${isSessionExpired(session) ? `Last used: ${kind}, whose session has expired` : `Signing now: ${kind}`}\n` +
 		`  ${session.walletAddress}\n` +
 		`  Choosing a path below replaces this.\n`
 	);
 }
 
-export async function authSetupCommand(opts: OutputOptions): Promise<void> {
+export async function authSetupCommand(opts: Pick<GlobalOptions, "json">): Promise<void> {
 	try {
 		if (!process.stdout.isTTY || !process.stdin.isTTY) {
-			console.error(
-				formatError(
-					new Error(
-						"`fibx auth setup` asks questions, so it needs a terminal. Use `fibx auth connect`, `fibx auth login <email>` or `fibx auth import` directly."
-					)
-				)
+			throw new FibxError(
+				ErrorCode.VALIDATION_ERROR,
+				"`fibx auth setup` asks questions, so it needs a terminal. Use `fibx auth connect`, `fibx auth login <email>` or `fibx auth import` directly."
 			);
-			process.exitCode = 1;
-			return;
 		}
 
 		console.log(
@@ -117,55 +102,31 @@ export async function authSetupCommand(opts: OutputOptions): Promise<void> {
 		const current = describeCurrentSetup();
 		if (current) console.log(chalk.gray(current));
 
-		// Loops so the explanation returns to the menu. Reading why a
-		// combination is unavailable is not a reason to lose the choice.
-		for (;;) {
-			const route = routeChoice(await select(SIGNING_PROMPT));
+		let choice = await select(SIGNING_PROMPT);
+		// Reading why a combination is unavailable is not a reason to lose the choice.
+		while (choice === "explain") {
+			console.log(chalk.gray(EXPLANATION));
+			choice = await select(SIGNING_PROMPT);
+		}
 
-			if (route === "explain") {
-				console.log(chalk.gray(EXPLANATION));
-				continue;
-			}
-
-			if (route === "cancel") {
-				console.log(chalk.gray("  Nothing changed.\n"));
-				return;
-			}
-
-			if (route === "connect") {
+		switch (choice) {
+			case "connect": {
 				const { authConnectCommand } = await import("./connect.js");
-				await authConnectCommand(opts);
-				return;
+				return await authConnectCommand(opts);
 			}
-
-			if (route === "import") {
+			case "privy": {
+				const email = await input({ message: "Email for the one-time code:" });
+				const { authLoginCommand } = await import("./login.js");
+				return await authLoginCommand(email, opts);
+			}
+			case "import": {
 				const { authImportCommand } = await import("./import.js");
-				const exitCodeBefore = process.exitCode;
-				await authImportCommand(opts);
-
-				// It catches its own errors and reports them by setting exitCode
-				// rather than throwing, so that is the only signal there is. After
-				// a failed or aborted import the hint below is advice about a
-				// wallet that does not exist — and reads as confirmation that the
-				// import worked.
-				if (process.exitCode !== exitCodeBefore) return;
-
-				console.log(
-					chalk.gray(
-						"\n  This path has no limits until you set some.\n" +
-							"  Start with: fibx policy set base.maxValue 0.05\n"
-					)
-				);
-				return;
+				return await authImportCommand(opts);
 			}
-
-			const email = await input({ message: "Email for the one-time code:" });
-			const { authLoginCommand } = await import("./login.js");
-			await authLoginCommand(email, opts);
-			return;
+			case "cancel":
+				console.log(chalk.gray("  Nothing changed.\n"));
 		}
 	} catch (error) {
-		console.error(formatError(error));
-		process.exitCode = 1;
+		outputError(error, opts);
 	}
 }

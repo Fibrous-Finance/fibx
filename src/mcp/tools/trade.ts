@@ -1,88 +1,94 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { handleSwapTokens } from "../handlers/trade.js";
+import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { DEFAULT_MAX_PRICE_IMPACT } from "../../services/trade/pair.js";
 import { handleGetQuote } from "../handlers/quote.js";
-import { withErrorHandling } from "./error-handling.js";
-import { ChainEnum } from "./schemas.js";
-import { DEFAULT_SLIPPAGE } from "../../lib/config.js";
-import {
-	MAX_SLIPPAGE_PERCENT,
-	MIN_SLIPPAGE_PERCENT,
-	slippageSchema,
-} from "../../lib/validation.js";
+import { handleSwapTokens, type SwapArgs } from "../handlers/trade.js";
+import { asTool, asWriteTool } from "./as-tool.js";
+import { amountKey, tokenKey } from "./same-request.js";
+import { AmountInput, ChainInput, SimulateInput, SlippageInput, TokenInput } from "./schemas.js";
 
-/**
- * Slippage is bounded here because the model calls these tools directly. The
- * bound itself lives in `src/lib/validation.ts` and is shared with the CLI's
- * `--slippage` flag and the app's swap form — see the comment there for why
- * nothing downstream can catch a bad value.
- *
- * This schema adds only the tool-facing parts: the default and the
- * description a model reads.
- */
-const SlippagePercent = slippageSchema
-	.default(DEFAULT_SLIPPAGE)
-	.describe(
-		`Slippage tolerance percentage (${MIN_SLIPPAGE_PERCENT}-${MAX_SLIPPAGE_PERCENT}, default: ${DEFAULT_SLIPPAGE})`
-	);
-
-export function registerTradeTools(server: McpServer): number {
-	// Headless: no host renders this from a resource. open_fibx composes the
-	// same handler into the app's snapshot, so a host with UI shows the route
-	// there instead of a standalone card.
-	server.registerTool(
-		"get_quote",
-		{
-			title: "Get Swap Quote",
-			description:
-				"Get a price quote for a token swap without authentication. Shows expected output amount, exchange rate, and route info. No wallet or session required — use this to check prices before committing to a swap. Supported chains: Base, HyperEVM, Monad. Returns both a readable summary and a `quote` object carrying the route's hops, the exact output, the slippage floor and a derived price impact — computed from the tokens' spot prices, not reported by the router, so treat it as an estimate. In a host that renders UI, prefer open_fibx, which shows the route and lets the user swap from it.",
-			inputSchema: {
-				amount: z.string().describe("Amount to quote (e.g. '0.1', '100')"),
-				from_token: z.string().describe("Source token symbol (e.g. 'ETH', 'USDC', 'MON')"),
-				to_token: z.string().describe("Destination token symbol"),
-				chain: ChainEnum.default("base").describe("Target blockchain network"),
-				slippage: SlippagePercent,
+export function registerTradeTools(server: McpServer): RegisteredTool[] {
+	return [
+		server.registerTool(
+			"get_quote",
+			{
+				title: "Swap Quote",
+				description:
+					"What a swap would give right now, through Fibrous. No wallet needed, nothing is signed. `quote.minReceived` is the " +
+					"least the swap would accept at this slippage: pass it to swap_tokens as min_received. `quote.priceImpact` is the " +
+					"percentage of value lost to thin liquidity, estimated from spot prices; null means a price is missing, so the cost " +
+					"is unknown. Where the host draws UI, open_fibx shows the same quote in an app the user can swap from.",
+				inputSchema: {
+					amount: AmountInput,
+					from_token: TokenInput.describe("The token to sell, as symbol or address"),
+					to_token: TokenInput.describe("The token to buy, as symbol or address"),
+					chain: ChainInput,
+					slippage: SlippageInput,
+				},
+				annotations: {
+					title: "Swap Quote",
+					readOnlyHint: true,
+					destructiveHint: false,
+					idempotentHint: true,
+					openWorldHint: true,
+				},
 			},
-			annotations: {
-				title: "Price Quote",
-				readOnlyHint: true,
-				destructiveHint: false,
-				idempotentHint: true,
-				openWorldHint: true,
-			},
-		},
-		withErrorHandling(handleGetQuote)
-	);
+			asTool(handleGetQuote)
+		),
 
-	server.registerTool(
-		"swap_tokens",
-		{
-			title: "Swap Tokens via Fibrous",
-			description:
-				"Swap tokens using Fibrous aggregator for optimal routing. Handles ERC-20 approvals and wrap/unwrap automatically. Supported chains: Base, HyperEVM, Monad. Set simulate=true for a no-broadcast preview; a gas estimate is returned where it can be calculated safely.",
-			inputSchema: {
-				amount: z.string().describe("Amount to swap (e.g. '0.1', '100')"),
-				from_token: z.string().describe("Source token symbol (e.g. 'ETH', 'USDC', 'MON')"),
-				to_token: z.string().describe("Destination token symbol"),
-				chain: ChainEnum.default("base").describe("Target blockchain network"),
-				slippage: SlippagePercent,
-				simulate: z
-					.boolean()
-					.optional()
-					.describe(
-						"Set true for a no-broadcast preview; gas estimates may be unavailable"
+		server.registerTool(
+			"swap_tokens",
+			{
+				title: "Swap Tokens",
+				description:
+					"Swap one token for another through Fibrous, approval included. Irreversible: confirm the amount, both tokens and the " +
+					"chain with the user first. Wrapping and unwrapping the native coin work the same way, at 1:1. Returns once the " +
+					"transaction is sent, not when it lands: follow with get_tx_status. simulate: true checks the balance, the price and the " +
+					"signing policy, runs the swap and sends nothing; `simulated` says when the chain could not run the swap itself. " +
+					"PRICE_MOVED means the price fell below min_received: quote again.",
+				inputSchema: {
+					amount: AmountInput,
+					from_token: TokenInput.describe("The token to sell, as symbol or address"),
+					to_token: TokenInput.describe("The token to buy, as symbol or address"),
+					chain: ChainInput,
+					slippage: SlippageInput,
+					min_received: AmountInput.optional().describe(
+						"`quote.minReceived` from the quote the user agreed to. The swap never accepts less. Always pass it when there was a quote"
 					),
+					max_price_impact: z
+						.number()
+						.min(0)
+						.max(100)
+						.optional()
+						.describe(
+							`Percent of the value the swap may lose to thin liquidity, ${DEFAULT_MAX_PRICE_IMPACT} by default. Raise it only when the user accepts that loss; 100 accepts any, an unknown one too`
+						),
+					wallet: z
+						.string()
+						.max(100)
+						.optional()
+						.describe(
+							"The address the user expects to pay. Fails if another wallet signs"
+						),
+					simulate: SimulateInput,
+				},
+				annotations: {
+					title: "Swap Tokens",
+					readOnlyHint: false,
+					destructiveHint: true,
+					idempotentHint: false,
+					openWorldHint: true,
+				},
 			},
-			annotations: {
-				title: "Token Swap",
-				readOnlyHint: false,
-				destructiveHint: true,
-				idempotentHint: false,
-				openWorldHint: true,
-			},
-		},
-		withErrorHandling(handleSwapTokens)
-	);
-
-	return 2;
+			asWriteTool(
+				async ({ chain, from_token, to_token, amount }: SwapArgs) => [
+					chain,
+					await tokenKey(from_token, chain),
+					await tokenKey(to_token, chain),
+					amountKey(amount),
+				],
+				handleSwapTokens
+			)
+		),
+	];
 }

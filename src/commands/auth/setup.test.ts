@@ -1,173 +1,161 @@
-import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import type * as SelectModule from "@inquirer/select";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanUp } from "../../lib/cleanup.js";
+import { paths } from "../../lib/config.js";
+import { loadSession, saveSession } from "../../services/auth/session.js";
+import { fibx } from "../../testing/cli.js";
+import { FakeNetwork } from "../../testing/network.js";
+import { FakeRelay, type RelayOptions } from "../../testing/relay.js";
+import { FakeServer } from "../../testing/server.js";
+import { atTerminal, withoutTerminal } from "../../testing/terminal.js";
+import { importTestKey, resetMachine, WALLET, WALLET_KEY } from "../../testing/wallet.js";
 
-const mocks = vi.hoisted(() => ({
-	select: vi.fn(),
-	authImportCommand: vi.fn(),
-	loadSession: vi.fn(),
+vi.mock("@walletconnect/sign-client", () => ({
+	default: { init: (options: RelayOptions) => relay.init(options) },
 }));
 
-vi.mock("@inquirer/select", async (original) => ({
-	...(await original<typeof SelectModule>()),
-	default: mocks.select,
-}));
-vi.mock("./import.js", () => ({ authImportCommand: mocks.authImportCommand }));
-// Never let the intro line read the developer's real session file.
-vi.mock("../../services/auth/session.js", () => ({ loadSession: mocks.loadSession }));
+let relay: FakeRelay;
+let server: FakeServer;
 
-const { routeChoice, authSetupCommand, SIGNING_PROMPT } = await import("./setup.js");
+beforeEach(async () => {
+	await cleanUp();
+	resetMachine();
+	new FakeNetwork().install();
+	relay = new FakeRelay();
+	server = new FakeServer().install();
+});
 
-describe("routeChoice", () => {
-	it("routes a wallet the user already has to WalletConnect", () => {
-		expect(routeChoice("1")).toBe("connect");
+const MENU = "How should FibX sign?";
+const [WALLET_CONNECT, PRIVY, IMPORT, EXPLAIN, CANCEL] = ["1\r", "2\r", "3\r", "4\r", "5\r"];
+
+describe("choosing how FibX signs", () => {
+	it("with an own wallet opens a pairing", async () => {
+		const person = atTerminal();
+
+		const setup = fibx("auth", "setup");
+		await person.answers(MENU, WALLET_CONNECT);
+
+		expect((await setup).stdout).toContain("wc:topic-1@2");
+		expect(loadSession()?.type).toBe("walletconnect");
 	});
 
-	it("routes an unattended wallet to Privy", () => {
-		expect(routeChoice("2")).toBe("privy");
+	it("with a wallet FibX uses on its own asks where to send the code", async () => {
+		const person = atTerminal();
+
+		const setup = fibx("auth", "setup");
+		await person.answers(MENU, PRIVY);
+		await person.answers("Email for the one-time code:", "user@example.com\r");
+
+		expect((await setup).stdout).toContain("fibx auth verify user@example.com <code>");
+		expect(server.requests).toMatchObject([{ body: { email: "user@example.com" } }]);
 	});
 
-	it("routes a private key to import", () => {
-		expect(routeChoice("3")).toBe("import");
+	it("with a private key asks for it, and says once how to limit it", async () => {
+		const person = atTerminal();
+
+		const setup = fibx("auth", "setup");
+		await person.answers(MENU, IMPORT);
+		await person.answers("Enter your private key:", `${WALLET_KEY}\r`);
+		const { stdout, stderr } = await setup;
+
+		expect(loadSession()?.type).toBe("private-key");
+		expect((stdout + stderr).match(/fibx policy set/g)).toHaveLength(1);
 	});
 
-	// The combination the research found unavailable. It gets an explanation
-	// rather than a path, which is the honest answer.
-	it("routes the unavailable combination to an explanation", () => {
-		expect(routeChoice("?")).toBe("explain");
+	// The advice is about a wallet that does not exist then, and reads as if the
+	// import had worked.
+	it("does not say how to limit a key that was not imported", async () => {
+		const person = atTerminal();
+
+		const setup = fibx("auth", "setup");
+		await person.answers(MENU, IMPORT);
+		await person.answers("Enter your private key:", "\x03");
+		const { exitCode, stdout, stderr } = await setup;
+
+		expect(exitCode).toBe(1);
+		expect(stdout + stderr).not.toContain("fibx policy set");
 	});
 
-	it("routes the cancel choice to leaving everything alone", () => {
-		expect(routeChoice("cancel")).toBe("cancel");
+	// Reading why a combination is unavailable is not a reason to lose the choice.
+	it("for what is not available explains why, and asks again", async () => {
+		const person = atTerminal();
+
+		const setup = fibx("auth", "setup");
+		await person.answers(MENU, EXPLAIN);
+		await person.reads("ERC-7715");
+		await person.answers(MENU, CANCEL);
+
+		expect((await setup).exitCode).toBe(0);
+	});
+});
+
+describe("the wallet that is there already", () => {
+	it("is named, and stays when the choice is to cancel", async () => {
+		importTestKey();
+		const person = atTerminal();
+
+		const setup = fibx("auth", "setup");
+		await person.reads("Signing now: a private key on this machine");
+		await person.reads(WALLET);
+		await person.answers(MENU, CANCEL);
+
+		expect((await setup).stdout).toContain("Nothing changed.");
+		expect(loadSession()?.walletAddress).toBe(WALLET);
 	});
 
-	it("treats anything else as the explanation too, rather than guessing", () => {
-		expect(routeChoice("")).toBe("explain");
-		expect(routeChoice("4")).toBe("explain");
+	it("is not said to be signing when its session has expired", async () => {
+		const expired = Buffer.from(JSON.stringify({ exp: 1 })).toString("base64url");
+		saveSession({
+			walletAddress: WALLET,
+			createdAt: "2026-12-01T00:00:00.000Z",
+			type: "privy",
+			walletId: "wallet-1",
+			userJwt: `header.${expired}.signature`,
+		});
+		const person = atTerminal();
+
+		const setup = fibx("auth", "setup");
+		await person.answers(MENU, CANCEL);
+		const { stdout } = await setup;
+
+		expect(stdout).toMatch(/a Privy wallet.*expired/);
+		expect(stdout).not.toContain("Signing now");
+	});
+
+	// Signing in again is what the error about such a file tells people to do.
+	it("can be replaced when its file is damaged", async () => {
+		mkdirSync(paths.config, { recursive: true });
+		writeFileSync(join(paths.config, "session.json"), '{"walletAddress":');
+		const person = atTerminal();
+
+		const setup = fibx("auth", "setup");
+		await person.reads("cannot be read");
+		await person.answers(MENU, WALLET_CONNECT);
+		await person.answers("Continue?", "y\r");
+
+		expect((await setup).exitCode).toBe(0);
+		expect(loadSession()?.type).toBe("walletconnect");
 	});
 });
 
 /**
- * The hint reads "This path has no limits until you set some" and names a
- * `fibx policy set` command. After a failed or aborted import the user is not
- * on that path at all, so the advice is about a wallet that does not exist —
- * and, worse, it reads as confirmation that the import worked.
+ * A terminal on stdout alone is not one that can answer:
+ * `foo | fibx auth setup` drew the list and then waited on a pipe forever.
  */
-describe("the imported-key hint", () => {
-	const originalIsTty = process.stdout.isTTY;
-	const originalStdinIsTty = process.stdin.isTTY;
+describe("without a terminal", () => {
+	it.each([
+		["at all", false],
+		["to read answers from", true],
+	])("%s, names the commands that need none", async (_what, stdout) => {
+		withoutTerminal();
+		process.stdout.isTTY = stdout;
 
-	function captureStdout(): string[] {
-		const lines: string[] = [];
-		vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
-			lines.push(args.map(String).join(" "));
-		});
-		return lines;
-	}
+		const { exitCode, stderr } = await fibx("auth", "setup");
 
-	beforeEach(() => {
-		vi.clearAllMocks();
-		process.stdout.isTTY = true;
-		process.stdin.isTTY = true;
-		process.exitCode = undefined;
-		mocks.select.mockResolvedValue("3");
-	});
-
-	afterEach(() => {
-		process.stdout.isTTY = originalIsTty;
-		process.stdin.isTTY = originalStdinIsTty;
-		process.exitCode = undefined;
-		vi.restoreAllMocks();
-	});
-
-	it("prints after an import that succeeded", async () => {
-		mocks.authImportCommand.mockResolvedValue(undefined);
-		const logged = captureStdout();
-
-		await authSetupCommand({ json: false });
-
-		expect(logged.join("\n")).toContain("fibx policy set");
-	});
-
-	// authImportCommand catches its own errors and reports them by setting
-	// exitCode rather than throwing, so that is the only signal there is.
-	it("stays quiet after an import that failed", async () => {
-		mocks.authImportCommand.mockImplementation(async () => {
-			process.exitCode = 1;
-		});
-		const logged = captureStdout();
-
-		await authSetupCommand({ json: false });
-
-		expect(logged.join("\n")).not.toContain("fibx policy set");
-		expect(process.exitCode).toBe(1);
-	});
-});
-
-/**
- * `auth setup` asks a question, and a question needs something on the other
- * end that can answer it. A terminal on stdout is not that thing:
- * `foo | fibx auth setup` renders the list to a TTY and then blocks on a pipe
- * forever.
- */
-describe("the terminal guard", () => {
-	const originalIsTty = process.stdout.isTTY;
-	const originalStdinIsTty = process.stdin.isTTY;
-
-	beforeEach(() => {
-		vi.clearAllMocks();
-		process.exitCode = undefined;
-	});
-
-	afterEach(() => {
-		process.stdout.isTTY = originalIsTty;
-		process.stdin.isTTY = originalStdinIsTty;
-		process.exitCode = undefined;
-		vi.restoreAllMocks();
-	});
-
-	function captureStderr(): string[] {
-		const lines: string[] = [];
-		vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
-			lines.push(args.map(String).join(" "));
-		});
-		return lines;
-	}
-
-	it("refuses with no terminal at all, naming the three direct commands", async () => {
-		process.stdout.isTTY = false;
-		process.stdin.isTTY = false;
-		const errors = captureStderr();
-
-		await authSetupCommand({ json: false });
-
-		expect(mocks.select).not.toHaveBeenCalled();
-		expect(errors.join("\n")).toContain("fibx auth connect");
-		expect(errors.join("\n")).toContain("fibx auth import");
-		expect(process.exitCode).toBe(1);
-	});
-
-	it("refuses when stdout is a terminal but stdin is not", async () => {
-		process.stdout.isTTY = true;
-		process.stdin.isTTY = false;
-		captureStderr();
-
-		await authSetupCommand({ json: false });
-
-		expect(mocks.select).not.toHaveBeenCalled();
-		expect(process.exitCode).toBe(1);
-	});
-});
-
-describe("the prompt's shape", () => {
-	it("offers every route the router knows, and no dead ones", () => {
-		// Separators carry no value; everything else must route somewhere real.
-		const values = SIGNING_PROMPT.choices
-			.map((choice) => (choice as { value?: string }).value)
-			.filter((value) => value !== undefined);
-
-		expect(values).toEqual(["1", "2", "3", "?", "cancel"]);
-		expect(new Set(values.map(routeChoice))).toEqual(
-			new Set(["connect", "privy", "import", "explain", "cancel"])
-		);
+		expect(exitCode).toBe(1);
+		for (const command of ["connect", "login <email>", "import"]) {
+			expect(stderr).toContain(`fibx auth ${command}`);
+		}
 	});
 });

@@ -1,25 +1,16 @@
-import { Command } from "commander";
-import { clearSession } from "../../services/auth/session.js";
-import { releaseWalletConnectSession } from "../../services/auth/release.js";
-import { runCommand } from "../../lib/cli-helpers.js";
+import { replaceSession } from "../../services/auth/replace.js";
+import { outputError, outputResult, success, type GlobalOptions } from "../../lib/format.js";
+import { confirmKeyLoss, type ReplaceOptions } from "./confirm-key-loss.js";
 
-export const logoutCommand = new Command("logout")
-	.description("Log out and clear current session")
-	.action(async () => {
-		await runCommand(
-			"Logging out...",
-			"Logged out. Session cleared.",
-			"Logout failed",
-			async () => {
-				try {
-					await releaseWalletConnectSession();
-				} finally {
-					// The user asked to leave. Whatever became of the wallet's
-					// side, the local session goes — a teardown problem is
-					// still reported, but it never leaves them logged in.
-					clearSession();
-				}
-			},
-			() => {}
-		);
-	});
+export async function logoutCommand(
+	opts: Pick<GlobalOptions, "json"> & ReplaceOptions
+): Promise<void> {
+	try {
+		await confirmKeyLoss("Logging out", opts);
+		await replaceSession(null);
+		if (opts.json) outputResult({ ok: true, message: "Logged out. Session cleared." }, opts);
+		else console.log(success("Logged out. Session cleared."));
+	} catch (error) {
+		outputError(error, opts);
+	}
+}

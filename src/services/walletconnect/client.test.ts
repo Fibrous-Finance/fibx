@@ -46,18 +46,22 @@ describe("getSignClient", () => {
 		expect(mocks.init).toHaveBeenCalledTimes(1);
 	});
 
-	// @walletconnect/logger writes pino records straight to the console. A
-	// user cancelling a transaction produced a bare
-	// `{ time: …, level: 50, msg: '' }` line above FibX's own output — noise
-	// carrying nothing, since every failure here surfaces as a thrown FibxError.
-	it("initialises the SDK with logging silenced", async () => {
+	/**
+	 * Both are on by default. @walletconnect/logger writes pino records straight to
+	 * the console, so a cancelled transaction printed a bare
+	 * `{ time: …, level: 50, msg: '' }` above FibX's own output. And the README
+	 * promises that there is no telemetry.
+	 */
+	it("switches the SDK's logging and its telemetry off", async () => {
 		const { signClient } = fakeSignClient();
 		mocks.init.mockResolvedValue(signClient);
 
 		const { getSignClient } = await import("./client.js");
 		await getSignClient();
 
-		expect(mocks.init).toHaveBeenCalledWith(expect.objectContaining({ logger: "silent" }));
+		expect(mocks.init).toHaveBeenCalledWith(
+			expect.objectContaining({ logger: "silent", telemetryEnabled: false })
+		);
 	});
 
 	// A failed init must not be cached, or one unreachable relay poisons the
@@ -96,8 +100,20 @@ describe("closeSignClient", () => {
 		expect(transportClose).toHaveBeenCalledTimes(1);
 	});
 
-	// index.ts calls it unconditionally after every command, and almost no
-	// command opens a relay connection.
+	// Whoever opens a connection registers its end, and index.ts runs what is
+	// registered. Forgotten there, the command never returns.
+	it("happens at the end of every run that opened a client", async () => {
+		const { signClient, heartbeatStop } = fakeSignClient();
+		mocks.init.mockResolvedValue(signClient);
+
+		const { getSignClient } = await import("./client.js");
+		const { cleanUp } = await import("../../lib/cleanup.js");
+		await getSignClient();
+		await cleanUp();
+
+		expect(heartbeatStop).toHaveBeenCalledTimes(1);
+	});
+
 	it("is a no-op when no client was ever opened", async () => {
 		const { closeSignClient } = await import("./client.js");
 
@@ -144,6 +160,32 @@ describe("closeSignClient", () => {
 
 		await expect(closeSignClient()).resolves.toBeUndefined();
 		expect(heartbeatStop).toHaveBeenCalledTimes(1);
+	});
+
+	// The command has printed its result by now, and somebody waits for the prompt.
+	it.each([
+		["opens", () => mocks.init.mockReturnValue(new Promise(() => {}))],
+		[
+			"closes",
+			() => {
+				const { signClient, transportClose } = fakeSignClient();
+				transportClose.mockReturnValue(new Promise(() => {}));
+				mocks.init.mockResolvedValue(signClient);
+			},
+		],
+	])("does not wait for a connection that never %s", async (_what, arrange) => {
+		arrange();
+		const { getSignClient, closeSignClient } = await import("./client.js");
+		void getSignClient();
+
+		vi.useFakeTimers();
+		try {
+			const closed = closeSignClient();
+			await vi.advanceTimersByTimeAsync(5_000);
+			await expect(closed).resolves.toBeUndefined();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	// An init that never resolved still leaves a memo behind; closing must not

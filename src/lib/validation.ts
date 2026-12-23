@@ -1,7 +1,20 @@
+import { isAddress, type Address } from "viem";
 import { z } from "zod";
 import { ErrorCode, FibxError } from "./errors.js";
 
-export const addressSchema = z.string().regex(/^0x[a-fA-F0-9]{40}$/, "Invalid EVM address");
+/**
+ * Mixed case is a checksum (EIP-55), so an address with one wrong character
+ * fails it. An address in one case carries none. In capitals it goes on in lower
+ * case, because viem takes those for a checksum that does not match.
+ */
+export const addressSchema = z
+	.string()
+	.regex(/^0x[a-fA-F0-9]{40}$/, "Invalid EVM address")
+	.refine(
+		(a) => isAddress(a) || a.slice(2) === a.slice(2).toUpperCase(),
+		"This address does not match its checksum, so a character in it is wrong. Copy it again."
+	)
+	.transform((a) => (isAddress(a) ? a : a.toLowerCase()));
 
 /**
  * A plain decimal in token units, with a dot as the decimal point.
@@ -36,24 +49,12 @@ export const amountSchema = z.string().superRefine((v, ctx) => {
 /**
  * The bound on slippage, defined once for every surface that takes one.
  *
- * Slippage is the floor on what a user receives: the swap path derives the
- * on-chain `min_received` from this number, and the local signing policy
- * cannot catch a bad one — `maxValue` bounds native value only, so an ERC-20
- * swap reaches the router with `value: 0n` and the cap never sees the amount.
- * A fat-fingered "5" becoming "50" collapses the floor with nothing in the way.
- *
- * Three callers, one definition:
- *
- * - the MCP tool schemas (`src/mcp/tools/trade.ts`), which is what the model
- *   calls, wrapping `slippageSchema` directly;
- * - `fibx quote` / `fibx trade` (`src/index.ts` → these commands), which pass
- *   through neither the schema nor any UI and were unbounded until this
- *   existed;
- * - the app's swap form, which refuses at a deliberately tighter 5%
- *   (`ui/src/quote.ts`) because a human typing into a box is a different risk
- *   from a caller asking for a wide slippage on an illiquid pair.
- *
- * The bound is not the form's: it is the outer wall behind it.
+ * Slippage is the floor on what a user receives: the swap derives the on-chain
+ * `min_received` from it, and a "5" typed as "50" collapses that floor. This is
+ * the outer wall, there for everybody. Inside it, the policy's `maxSlippage`
+ * holds for those who set one, and the app's form stops at 5% (`ui/src/quote.ts`),
+ * because a person typing into a box is a different risk from a caller asking for
+ * a wide slippage on an illiquid pair.
  */
 export const MIN_SLIPPAGE_PERCENT = 0.01;
 export const MAX_SLIPPAGE_PERCENT = 50;
@@ -71,7 +72,18 @@ export function validateSlippage(slippage: number): number {
 	return result.data;
 }
 
-export function validateAddress(addr: string): string {
+/** `--slippage` and friends: "1,5" and "1abc" are refused, where parseFloat read both as 1. */
+export function parsePercent(raw: string, name: string): number {
+	if (!DECIMAL.test(raw)) {
+		throw new FibxError(
+			ErrorCode.VALIDATION_ERROR,
+			`${name} must be a plain number of percent, like 0.5 — got "${raw}".`
+		);
+	}
+	return Number(raw);
+}
+
+export function validateAddress(addr: string): Address {
 	const result = addressSchema.safeParse(addr);
 	if (!result.success) {
 		throw new FibxError(
@@ -79,7 +91,7 @@ export function validateAddress(addr: string): string {
 			result.error.issues[0]?.message ?? "Invalid EVM address"
 		);
 	}
-	return result.data;
+	return result.data as Address;
 }
 
 export function validateAmount(amount: string): string {

@@ -1,23 +1,11 @@
-import { getChainConfig } from "../../services/chain/constants.js";
-import { resolveToken } from "../../services/fibrous/tokens.js";
-import { getRouteAndCallData } from "../../services/fibrous/route.js";
-import { DEFAULT_SLIPPAGE } from "../../lib/config.js";
-import { validateAmount, validateSlippage } from "../../lib/validation.js";
-import { parseAmount, formatAmount } from "../../lib/parseAmount.js";
-import {
-	createSpinner,
-	outputResult,
-	outputError,
-	type OutputOptions,
-	type GlobalOptions,
-} from "../../lib/format.js";
 import chalk from "chalk";
+import { getQuote, type Quote } from "../../services/trade/quote.js";
 import { MINT } from "../../lib/brand.js";
+import { runCommand } from "../../lib/cli-helpers.js";
+import { DEFAULT_SLIPPAGE } from "../../lib/config.js";
+import { formatPercent, outputResult, type GlobalOptions } from "../../lib/format.js";
 
-// Dummy destination for route queries — does not affect route calculation
-const QUOTE_DESTINATION = "0x0000000000000000000000000000000000000001";
-
-interface QuoteOptions extends OutputOptions {
+export interface QuoteOptions extends GlobalOptions {
 	slippage: number;
 }
 
@@ -27,116 +15,61 @@ export async function quoteCommand(
 	to: string,
 	opts: QuoteOptions
 ): Promise<void> {
-	const spinner = createSpinner("Fetching quote...").start();
-
-	try {
-		validateAmount(amount);
-		// The same bound the MCP tool schema enforces (src/lib/validation.ts).
-		// `--slippage` reaches here as a bare parseFloat from src/index.ts, so
-		// without this the CLI walks straight past every other wall.
-		const slippage = validateSlippage(opts.slippage ?? DEFAULT_SLIPPAGE);
-
-		if (from.toLowerCase() === to.toLowerCase()) {
-			throw new Error("Source and destination tokens cannot be the same.");
-		}
-
-		const globalOpts = opts as unknown as GlobalOptions;
-		const chainName = globalOpts.chain || "base";
-		const chain = getChainConfig(chainName);
-
-		spinner.text = `Resolving tokens on ${chain.name}...`;
-		const [tokenIn, tokenOut] = await Promise.all([
-			resolveToken(from, chain),
-			resolveToken(to, chain),
-		]);
-
-		const amountBaseUnits = parseAmount(amount, tokenIn.decimals);
-		const isNativeInput =
-			tokenIn.address.toLowerCase() === chain.nativeTokenAddress.toLowerCase();
-		const isNativeOutput =
-			tokenOut.address.toLowerCase() === chain.nativeTokenAddress.toLowerCase();
-		const isWrappedInput =
-			tokenIn.address.toLowerCase() === chain.wrappedNativeAddress.toLowerCase();
-		const isWrappedOutput =
-			tokenOut.address.toLowerCase() === chain.wrappedNativeAddress.toLowerCase();
-
-		// Wrap: native → wrapped (1:1 rate, no route needed)
-		if (isNativeInput && isWrappedOutput) {
-			spinner.succeed("Quote ready");
-			outputResult(
-				{
-					input: `${amount} ${tokenIn.symbol}`,
-					output: `${amount} ${tokenOut.symbol}`,
-					rate: `1 ${tokenIn.symbol} = 1 ${tokenOut.symbol}`,
-					operation: "Wrap (direct contract call)",
-					chain: chain.name,
-				},
-				opts
-			);
-			printCta(amount, from, to, opts);
-			return;
-		}
-
-		// Unwrap: wrapped → native (1:1 rate, no route needed)
-		if (isWrappedInput && isNativeOutput) {
-			spinner.succeed("Quote ready");
-			outputResult(
-				{
-					input: `${amount} ${tokenIn.symbol}`,
-					output: `${amount} ${tokenOut.symbol}`,
-					rate: `1 ${tokenIn.symbol} = 1 ${tokenOut.symbol}`,
-					operation: "Unwrap (direct contract call)",
-					chain: chain.name,
-				},
-				opts
-			);
-			printCta(amount, from, to, opts);
-			return;
-		}
-
-		// Standard swap — fetch route from Fibrous
-		spinner.text = "Finding best route...";
-		const routeData = await getRouteAndCallData(
-			{
-				amount: amountBaseUnits.toString(),
-				tokenInAddress: tokenIn.address,
-				tokenOutAddress: tokenOut.address,
-				slippage,
-				destination: QUOTE_DESTINATION,
-			},
-			chain
-		);
-
-		const outputAmount = formatAmount(BigInt(routeData.route.outputAmount), tokenOut.decimals);
-
-		// Calculate exchange rate
-		const inputNum = parseFloat(amount);
-		const outputNum = parseFloat(outputAmount);
-		const rate = inputNum > 0 ? (outputNum / inputNum).toFixed(4) : "N/A";
-
-		spinner.succeed("Quote ready");
-		outputResult(
-			{
-				input: `${amount} ${tokenIn.symbol}`,
-				output: `~${outputAmount} ${tokenOut.symbol}`,
-				rate: `1 ${tokenIn.symbol} ≈ ${rate} ${tokenOut.symbol}`,
-				slippage: `${slippage}%`,
-				router: routeData.router_address,
-				chain: chain.name,
-			},
-			opts
-		);
-		printCta(amount, from, to, opts);
-	} catch (error) {
-		spinner.fail("Quote failed");
-		outputError(error, opts);
-	}
+	await runCommand(
+		{ doing: "Finding the best route...", done: "Quote ready", failed: "Quote failed" },
+		() => getQuote({ amount, from, to, chain: opts.chain, slippage: opts.slippage }),
+		(quote) => {
+			outputResult(describe(quote), opts);
+			if (opts.json) return;
+			console.log(`\n  ${chalk.dim("→ To execute:")} ${tradeFor(quote, from, to)}\n`);
+		},
+		opts
+	);
 }
 
-function printCta(amount: string, from: string, to: string, opts: OutputOptions): void {
-	if (!opts.json) {
-		console.log(
-			`\n  ${chalk.dim("→ To execute:")} ${chalk.hex(MINT)(`fibx trade ${amount} ${from} ${to}`)}\n`
-		);
+function describe(quote: Quote): Record<string, unknown> {
+	const { operation, chain, amountIn, amountOut, rate } = quote;
+	const [from, to] = [quote.tokenIn.symbol, quote.tokenOut.symbol];
+	if (operation !== "swap") {
+		return {
+			input: `${amountIn} ${from}`,
+			output: `${amountOut} ${to}`,
+			rate: `1 ${from} = 1 ${to}`,
+			operation: `${operation === "wrap" ? "Wrap" : "Unwrap"} (direct contract call)`,
+			chain: chain.name,
+		};
 	}
+	return {
+		input: `${amountIn} ${from}`,
+		output: `~${amountOut} ${to}`,
+		rate: `1 ${from} ≈ ${rate} ${to}`,
+		minReceived: `${quote.minReceived} ${to}`,
+		priceImpact: formatPercent(quote.priceImpact),
+		slippage: `${quote.slippage}%`,
+		router: quote.router,
+		chain: chain.name,
+	};
+}
+
+/** One word to a shell. A token's name can hold a `$` or a `;`, and this gets pasted. */
+const shellWord = (text: string) =>
+	/^[\w.-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`;
+
+/**
+ * The command that executes a quote. It has this quote's slippage and floor, so
+ * what is executed is what was read, and the tokens as they were asked for: two
+ * can share a symbol, and then only the address says which.
+ */
+function tradeFor(
+	{ operation, chain, amountIn, slippage, minReceived }: Quote,
+	from: string,
+	to: string
+): string {
+	const parts = ["fibx trade", amountIn, shellWord(from), shellWord(to)];
+	if (chain.name !== "base") parts.push(`--chain ${chain.name}`);
+	if (operation === "swap") {
+		if (slippage !== DEFAULT_SLIPPAGE) parts.push(`--slippage ${slippage}`);
+		parts.push(`--min-received ${minReceived}`);
+	}
+	return chalk.hex(MINT)(parts.join(" "));
 }

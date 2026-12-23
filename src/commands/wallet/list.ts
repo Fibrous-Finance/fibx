@@ -1,21 +1,16 @@
-import { AUTH_HINT, loadSession } from "../../services/auth/session.js";
-import { outputResult, outputError, type OutputOptions } from "../../lib/format.js";
+import { isSessionExpired, readableSession } from "../../services/auth/session.js";
+import { outputError, outputResult, type GlobalOptions } from "../../lib/format.js";
 
-export async function walletsCommand(opts: OutputOptions): Promise<void> {
+export function walletsCommand(opts: Pick<GlobalOptions, "json">): void {
 	try {
-		const session = loadSession();
-
-		if (!session) {
-			outputResult({ message: `No active session. ${AUTH_HINT}` }, opts);
-			return;
-		}
-
+		const session = readableSession();
 		outputResult(
 			{
 				address: session.walletAddress,
 				walletId: session.walletId ?? "N/A",
 				type: session.type,
 				createdAt: session.createdAt,
+				...(isSessionExpired(session) ? { expired: true } : {}),
 			},
 			opts
 		);

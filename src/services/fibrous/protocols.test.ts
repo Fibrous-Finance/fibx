@@ -1,83 +1,40 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { writeCache } from "../../lib/cache.js";
+import { FakeNetwork } from "../../testing/network.js";
+import { resetMachine } from "../../testing/wallet.js";
+import { SUPPORTED_CHAINS } from "../chain/constants.js";
+import { getProtocolNames } from "./protocols.js";
 
-// readCache/writeCache resolve through paths.cache to the developer's real
-// cache directory, and fetchWithTimeout would reach the network. Both are
-// mocked so this test touches neither.
-const mocks = vi.hoisted(() => ({
-	readCache: vi.fn(),
-	writeCache: vi.fn(),
-	fetchWithTimeout: vi.fn(),
-}));
+const names = () => getProtocolNames(SUPPORTED_CHAINS.base);
 
-vi.mock("../../lib/cache.js", () => ({
-	readCache: mocks.readCache,
-	writeCache: mocks.writeCache,
-}));
-vi.mock("../../lib/fetch.js", () => ({ fetchWithTimeout: mocks.fetchWithTimeout }));
-
-const { getProtocolNames } = await import("./protocols.js");
-
-const chain = { fibrousNetwork: "base" } as never;
-
-beforeEach(() => {
-	vi.clearAllMocks();
-	mocks.readCache.mockReturnValue(null);
-});
+beforeEach(resetMachine);
 
 describe("getProtocolNames", () => {
-	it("maps protocol ids to display names", async () => {
-		mocks.fetchWithTimeout.mockResolvedValue({
-			ok: true,
-			json: async () => [
-				{ protocol: 1, display_name: "Uniswap V3" },
-				{ protocol: 4, display_name: "Aerodrome" },
-			],
-		});
+	it("maps protocol ids to display names, and asks once a day", async () => {
+		const network = new FakeNetwork().install();
 
-		const names = await getProtocolNames(chain);
+		expect(await names()).toEqual(new Map([[5, "Uniswap V3"]]));
+		await names();
 
-		expect(names.get(1)).toBe("Uniswap V3");
-		expect(names.get(4)).toBe("Aerodrome");
+		expect(network.requests).toHaveLength(1);
 	});
 
-	// This lookup is decoration. A quote that failed because a name could not
-	// be fetched would be a swap the user cannot make for a cosmetic reason.
-	it("returns an empty map when the endpoint fails, rather than throwing", async () => {
-		mocks.fetchWithTimeout.mockResolvedValue({ ok: false, status: 503 });
+	// The names are decoration. A quote that failed because one could not be
+	// fetched would be a swap the user cannot make for a cosmetic reason.
+	it.each([
+		["the endpoint fails", () => Promise.resolve(new Response("", { status: 503 }))],
+		["nothing answers", () => Promise.reject(new TypeError("fetch failed"))],
+		["the answer is not a list", () => Promise.resolve(Response.json({ no: "list" }))],
+	])("is empty when %s", async (_what, answer) => {
+		vi.stubGlobal("fetch", answer);
 
-		await expect(getProtocolNames(chain)).resolves.toEqual(new Map());
+		await expect(names()).resolves.toEqual(new Map());
 	});
 
-	it("returns an empty map when the fetch itself rejects", async () => {
-		mocks.fetchWithTimeout.mockRejectedValue(new Error("offline"));
+	it("is empty when the cached entry is not a list", async () => {
+		writeCache("protocols-base", { not: "a list" });
+		new FakeNetwork().install();
 
-		await expect(getProtocolNames(chain)).resolves.toEqual(new Map());
-	});
-
-	// A timeout is the case that matters most: this call runs in parallel with
-	// the route fetch, so a hanging endpoint would hold the quote open.
-	it("returns an empty map when the request aborts", async () => {
-		mocks.fetchWithTimeout.mockRejectedValue(
-			Object.assign(new Error("aborted"), { name: "AbortError" })
-		);
-
-		await expect(getProtocolNames(chain)).resolves.toEqual(new Map());
-	});
-
-	it("serves a cached list without fetching", async () => {
-		mocks.readCache.mockReturnValue([{ protocol: 9, display_name: "Cached DEX" }]);
-
-		const names = await getProtocolNames(chain);
-
-		expect(names.get(9)).toBe("Cached DEX");
-		expect(mocks.fetchWithTimeout).not.toHaveBeenCalled();
-	});
-
-	// readCache returns whatever JSON was on disk. A corrupt entry must not
-	// reject — the cached path is inside the try for exactly this reason.
-	it("returns an empty map when the cached entry is not an array", async () => {
-		mocks.readCache.mockReturnValue({ not: "an array" });
-
-		await expect(getProtocolNames(chain)).resolves.toEqual(new Map());
+		await expect(names()).resolves.toEqual(new Map());
 	});
 });

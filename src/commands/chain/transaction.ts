@@ -1,40 +1,66 @@
-import type { Hash } from "viem";
-import { getPublicClient } from "../../services/chain/client.js";
-import { getChainConfig } from "../../services/chain/constants.js";
-import { outputResult, type OutputOptions, type GlobalOptions } from "../../lib/format.js";
+import type { Hash, ReplacementReturnType } from "viem";
+import { explorerTxUrl, getChainConfig } from "../../services/chain/constants.js";
+import { RECEIPT_TIMEOUT_MS } from "../../services/chain/receipt.js";
+import { getPublicClient } from "../../services/chain/rpc.js";
+import { getTxStatus } from "../../services/chain/tx-status.js";
 import { runCommand } from "../../lib/cli-helpers.js";
+import { ErrorCode, FibxError } from "../../lib/errors.js";
+import { outputResult, type GlobalOptions } from "../../lib/format.js";
 
-export async function txStatusCommand(hash: string, opts: OutputOptions): Promise<void> {
+export async function txStatusCommand(hash: Hash, opts: GlobalOptions): Promise<void> {
 	await runCommand(
-		`Fetching transaction ${hash.slice(0, 10)}...`,
-		"Transaction fetched",
-		"Failed to fetch transaction",
+		{ doing: "Looking up the transaction...", failed: "No answer about this transaction" },
 		async (spinner) => {
-			const globalOpts = opts as unknown as GlobalOptions;
-			const chainName = globalOpts.chain || "base";
-			const chain = getChainConfig(chainName);
+			const chain = getChainConfig(opts.chain);
+			const client = getPublicClient(chain);
+			let current = hash;
 
-			const publicClient = getPublicClient(chain);
-			const txHash = hash as Hash;
+			let found = await getTxStatus(chain, current);
+			if (found.status === "pending") {
+				spinner.text = "Sent, waiting for a block...";
+				let replacement: ReplacementReturnType | undefined;
+				// Still pending after that is an answer too, not an error.
+				await client
+					.waitForTransactionReceipt({
+						hash: current,
+						timeout: RECEIPT_TIMEOUT_MS,
+						onReplaced: (event) => {
+							replacement = event;
+						},
+					})
+					.catch(() => null);
+				// No node knows the old hash any more, and "never sent" is how a
+				// swap that went through at a higher fee gets paid for twice.
+				if (replacement) {
+					const by = replacement.transaction.hash;
+					if (replacement.reason !== "repriced") {
+						throw new FibxError(
+							ErrorCode.TX_REPLACED,
+							`This transaction was ${replacement.reason} from the wallet and did not happen: ${by} took its place.`,
+							{ txHash: current, replacedBy: by }
+						);
+					}
+					spinner.info(`Sped up from the wallet, as ${by}`);
+					current = by;
+				}
+				found = await getTxStatus(chain, current);
+			}
+			if (found.status === "not_found") {
+				throw new FibxError(
+					ErrorCode.TX_NOT_FOUND,
+					`No node on ${chain.name} knows this transaction. It was never sent, was dropped, or is on another chain (--chain).`,
+					{ txHash: current }
+				);
+			}
 
-			spinner.text = "Waiting for receipt...";
-			const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
-
-			spinner.text =
-				receipt.status === "success" ? "Transaction confirmed" : "Transaction reverted";
-
-			const explorerLink = chain.viemChain.blockExplorers?.default.url
-				? `${chain.viemChain.blockExplorers.default.url}/tx/${hash}`
-				: undefined;
-
+			const { status, ...details } = found;
+			spinner.stop();
 			return {
-				status: receipt.status,
-				blockNumber: receipt.blockNumber.toString(),
-				gasUsed: receipt.gasUsed.toString(),
-				from: receipt.from,
-				to: receipt.to,
-				txHash: hash,
-				...(explorerLink ? { explorer: explorerLink } : {}),
+				// What this command has always called it.
+				status: status === "confirmed" ? "success" : status,
+				...details,
+				txHash: current,
+				explorer: explorerTxUrl(chain, current),
 				chain: chain.name,
 			};
 		},

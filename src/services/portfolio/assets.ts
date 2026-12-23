@@ -6,8 +6,9 @@
 export interface Asset {
 	symbol: string;
 	balance: string;
-	price: number;
-	usdValue: number;
+	/** USD. Null when nobody has a current price: zero would say it is worthless. */
+	price: number | null;
+	usdValue: number | null;
 }
 
 interface PricedToken {
@@ -18,69 +19,65 @@ interface PricedToken {
 
 interface TokenBalance {
 	token: { address: string };
+	/** In whole tokens, e.g. "1.25". */
 	balance: string;
 }
 
-interface NativeInput {
-	symbol: string;
-	/** Decoded native balance, e.g. "1.25". */
-	balance: string;
-	price: number;
+interface Chain {
+	nativeSymbol: string;
+	nativeTokenAddress: string;
+	wrappedNativeAddress: string;
 }
 
 /**
- * Build the asset list for one chain.
+ * Build the asset list for one chain, most valuable first and unpriced last.
  *
- * `nativePlaceholderAddress` is the pseudo-address (zero address) some balance
- * APIs use to report the native coin. It is skipped because the native balance
- * is supplied separately via `native` — counting both would double the total.
+ * Fibrous reports the native coin as a zero-address token. That row is skipped,
+ * because the native balance comes from the chain itself and counting both would
+ * double it.
  *
  * Wrapped native (WETH/WHYPE/WMON) is deliberately NOT skipped: it is a real,
  * separately-held ERC-20 and excluding it understates net worth.
  */
 export function buildChainAssets(
-	native: NativeInput,
-	tokenBalances: TokenBalance[],
-	tokens: PricedToken[],
-	nativePlaceholderAddress: string
+	nativeBalance: string,
+	tokenBalances: readonly TokenBalance[],
+	tokens: readonly PricedToken[],
+	chain: Chain
 ): Asset[] {
-	const assets: Asset[] = [];
+	const listed = new Map(tokens.map((token) => [token.address.toLowerCase(), token]));
+	const priceOf = (address: string): number | null => {
+		const price = listed.get(address.toLowerCase())?.price;
+		return price === undefined ? null : Number(price);
+	};
+	const value = (symbol: string, balance: string, price: number | null): Asset[] =>
+		Number(balance) > 0
+			? [
+					{
+						symbol,
+						balance,
+						price,
+						usdValue: price === null ? null : Number(balance) * price,
+					},
+				]
+			: [];
 
-	const nativeBalanceNum = parseFloat(native.balance);
-	if (nativeBalanceNum > 0) {
-		assets.push({
-			symbol: native.symbol,
-			balance: native.balance,
-			price: native.price,
-			usdValue: nativeBalanceNum * native.price,
-		});
-	}
-
-	const tokensByAddress = new Map(tokens.map((t) => [t.address.toLowerCase(), t]));
-	const placeholder = nativePlaceholderAddress.toLowerCase();
-
-	for (const item of tokenBalances) {
-		const balanceNum = parseFloat(item.balance);
-		if (!(balanceNum > 0)) continue;
-
-		const addr = item.token.address.toLowerCase();
-		if (addr === placeholder) continue;
-
-		const token = tokensByAddress.get(addr);
-		const price = token?.price ? parseFloat(token.price) : 0;
-
-		assets.push({
-			symbol: token?.symbol ?? addr.slice(0, 10),
-			balance: item.balance,
-			price,
-			usdValue: balanceNum * price,
-		});
-	}
-
-	assets.sort((a, b) => b.usdValue - a.usdValue);
-	return assets;
+	// The coin and its wrapped token trade at the same price, and lists carry one,
+	// the other or both.
+	const nativePrice = priceOf(chain.nativeTokenAddress) ?? priceOf(chain.wrappedNativeAddress);
+	const placeholder = chain.nativeTokenAddress.toLowerCase();
+	const assets = [
+		...value(chain.nativeSymbol, nativeBalance, nativePrice),
+		...tokenBalances.flatMap(({ token: { address }, balance }) => {
+			if (address.toLowerCase() === placeholder) return [];
+			const symbol = listed.get(address.toLowerCase())?.symbol ?? address.slice(0, 10);
+			return value(symbol, balance, priceOf(address));
+		}),
+	];
+	return assets.sort((a, b) => (b.usdValue ?? -1) - (a.usdValue ?? -1));
 }
 
-export function sumUsd(assets: Asset[]): number {
-	return assets.reduce((sum, a) => sum + a.usdValue, 0);
+/** What the priced ones add up to. */
+export function sumUsd(assets: readonly Asset[]): number {
+	return assets.reduce((sum, { usdValue }) => sum + (usdValue ?? 0), 0);
 }

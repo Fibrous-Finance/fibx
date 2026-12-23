@@ -1,99 +1,86 @@
 import { randomUUID } from "node:crypto";
-import { clearSession, loadSession, saveSession } from "../../services/auth/session.js";
-import { releaseWalletConnectSession } from "../../services/auth/release.js";
-import { getChainConfig, SUPPORTED_CHAINS } from "../../services/chain/constants.js";
+import { assertAgreed, replaceSession } from "../../services/auth/replace.js";
+import {
+	isSessionExpired,
+	loadSession,
+	lossOf,
+	lostWithSession,
+} from "../../services/auth/session.js";
+import { CHAIN_NAMES, getChainConfig, SUPPORTED_CHAINS } from "../../services/chain/constants.js";
+import { configService } from "../../services/config/config.js";
+import { parseRpcUrl, setCustomRpc } from "../../services/config/rpc-url.js";
 import { checkHealth } from "../../services/fibrous/health.js";
-import { createPairing } from "../../services/walletconnect/connect.js";
-import { renderQrDataUri } from "../../services/walletconnect/qr.js";
-import { jsonResult } from "./utils.js";
+import { ErrorCode, FibxError } from "../../lib/errors.js";
+import { explainError } from "../../lib/explain-error.js";
+import { redactUrls } from "../../lib/text.js";
+import type { Consent } from "../consent.js";
 
 export async function handleGetAuthStatus({ chain }: { chain: string }) {
+	const config = getChainConfig(chain);
 	const session = loadSession();
-	const chainConfig = getChainConfig(chain);
-
-	let fibrousStatus = "unreachable";
-	try {
-		const health = await checkHealth(chainConfig);
-		fibrousStatus = health.message;
-	} catch {
-		fibrousStatus = "unreachable";
-	}
-
-	if (!session) {
-		return jsonResult({
-			authenticated: false,
-			walletAddress: null,
-			sessionType: null,
-			authType: null,
-			requiresApprovalPerTransaction: false,
-			chain: chainConfig.name,
-			fibrousStatus,
-		});
-	}
-
-	return jsonResult({
-		authenticated: true,
-		walletAddress: session.walletAddress,
-		sessionType: session.type,
-		authType: session.type,
-		requiresApprovalPerTransaction: session.type === "walletconnect",
-		chain: chainConfig.name,
-		fibrousStatus,
-	});
+	const expired = session !== null && isSessionExpired(session);
+	return {
+		authenticated: session !== null && !expired,
+		/** The wallet is still there; signing with it takes a new login. */
+		sessionExpired: expired,
+		walletAddress: session?.walletAddress ?? null,
+		sessionType: session?.type ?? null,
+		authType: session?.type ?? null,
+		requiresApprovalPerTransaction: session?.type === "walletconnect",
+		chain: config.name,
+		fibrousStatus: (await checkHealth(config)) ?? "unreachable",
+	};
 }
 
-export async function handleConfigAction({
-	action,
-	chain,
-	url,
-}: {
+export interface ConfigArgs {
 	action: "set-rpc" | "get-rpc" | "reset-rpc" | "list";
 	chain?: string;
 	url?: string;
-}) {
-	const { configService } = await import("../../services/config/config.js");
+}
 
+/** An RPC URL is a credential as often as not, so none is shown past its host. */
+export async function handleConfigAction({ action, chain, url }: ConfigArgs, consent: Consent) {
 	if (action === "list") {
-		const config = configService.getConfig();
-		return jsonResult({ action, rpcUrls: config.rpcUrls });
-	}
-
-	if (action === "reset-rpc") {
-		if (chain) {
-			if (!SUPPORTED_CHAINS[chain]) {
-				throw new Error(
-					`Unsupported chain: ${chain}. Supported: ${Object.keys(SUPPORTED_CHAINS).join(", ")}`
-				);
-			}
-			configService.resetRpcUrl(chain);
-			return jsonResult({ action, chain, url: SUPPORTED_CHAINS[chain]?.rpcUrl });
-		}
-		configService.resetAll();
-		return jsonResult({ action, rpcUrls: {} });
-	}
-
-	if (!chain) throw new Error("Chain is required for this action.");
-	if (!SUPPORTED_CHAINS[chain]) {
-		throw new Error(
-			`Unsupported chain: ${chain}. Supported: ${Object.keys(SUPPORTED_CHAINS).join(", ")}`
+		const custom = configService.getConfig().rpcUrls;
+		const rpcUrls = Object.fromEntries(
+			CHAIN_NAMES.flatMap((name) =>
+				custom[name] ? [[name, redactUrls(custom[name])] as const] : []
+			)
 		);
+		return { action, rpcUrls };
+	}
+	if (action === "reset-rpc" && !chain) {
+		configService.resetAll();
+		return { action, rpcUrls: {} };
+	}
+	if (!chain) {
+		throw new FibxError(ErrorCode.VALIDATION_ERROR, `Pass \`chain\` for ${action}.`);
 	}
 
+	const config = getChainConfig(chain);
+	const [builtIn] = SUPPORTED_CHAINS[config.name].rpcUrls;
+	if (action === "reset-rpc") {
+		configService.resetRpcUrl(config.name);
+		return { action, chain: config.name, url: builtIn };
+	}
 	if (action === "get-rpc") {
-		const customUrl = configService.getRpcUrl(chain);
-		const defaultUrl = SUPPORTED_CHAINS[chain]?.rpcUrl;
-		return jsonResult({ action, chain, url: customUrl || defaultUrl });
+		const custom = configService.getRpcUrl(config.name);
+		return {
+			action,
+			chain: config.name,
+			url: custom ? redactUrls(custom) : builtIn,
+			custom: custom !== undefined,
+		};
 	}
 
-	if (!url) throw new Error("URL is required for set-rpc.");
-	try {
-		new URL(url);
-	} catch {
-		throw new Error("Invalid URL format.");
-	}
-
-	configService.setRpcUrl(chain, url);
-	return jsonResult({ action, chain, url });
+	if (!url) throw new FibxError(ErrorCode.VALIDATION_ERROR, "Pass `url` for set-rpc.");
+	const { host } = parseRpcUrl(url);
+	await consent(
+		`Let ${host} answer for ${config.name}? FibX would believe what it says about your balances, fees and transactions, and it would see your address.`,
+		`fibx config set-rpc ${config.name} <url>`
+	);
+	await setCustomRpc(config, url);
+	return { action, chain: config.name, url: redactUrls(url) };
 }
 
 type PairingState =
@@ -102,74 +89,72 @@ type PairingState =
 	| { status: "failed"; error: string };
 
 /**
- * What a caller can observe. Derived from PairingState so a new state cannot be
- * added without appearing here; "unknown" is not a state a pairing reaches, it
- * is this process not holding the id at all.
- */
-type ConnectStatus = PairingState["status"] | "unknown";
-
-/**
  * Pending pairings, keyed by an id handed back to the caller. The MCP server is
  * one long-lived process, so this needs no persistence — and a pairing that
  * outlives the process is not resumable anyway.
  */
 const pairings = new Map<string, PairingState>();
 
-export async function handleConnectWallet(): Promise<{
-	uri: string;
-	qrDataUri: string;
-	pairingId: string;
-}> {
-	// Before the new pairing, not after: teardown destroys the whole pairing
-	// store, so running it once this call's own pairing exists would take the
-	// new keys with it. Pairing again otherwise leaves the previous session
-	// live in the user's wallet — mirrors src/commands/auth/connect.ts.
-	await releaseWalletConnectSession();
+/** The wallet a card has on it, from `get_auth_status` when it was drawn. */
+export interface ShownWallet {
+	walletAddress?: string | null;
+	sessionType?: string | null;
+}
 
-	const { uri, approval } = await createPairing();
+/**
+ * For the card's own buttons. Pressing one agrees to losing the key that the
+ * card shows, and no other: a card stays in the chat while the user signs in
+ * somewhere else.
+ */
+export function byClickOn({ walletAddress, sessionType }: ShownWallet): Consent {
+	return async () => {
+		const shown = walletAddress && sessionType === "private-key";
+		assertAgreed(shown ? lossOf({ walletAddress, type: sessionType }) : null);
+	};
+}
+
+/**
+ * Asks before an imported key goes, and returns what may. A session that signing
+ * in brings back goes unasked.
+ */
+async function agreeToLoss(
+	question: string,
+	command: string,
+	consent: Consent
+): Promise<string | null> {
+	const lost = lostWithSession();
+	if (lost) {
+		await consent(`${question} That deletes ${lost}. There may be no other copy.`, command);
+	}
+	return lost;
+}
+
+export async function handleConnectWallet(consent: Consent) {
+	const agreed = await agreeToLoss("Connect another wallet?", "fibx auth connect", consent);
+
+	// Loaded here, so a server nobody pairs with never loads the WalletConnect SDK.
+	const { pairWallet } = await import("../../services/auth/pair.js");
+	const { uri, approved } = await pairWallet(agreed);
 	const pairingId = randomUUID();
 	pairings.set(pairingId, { status: "pending" });
 
 	// Resolve in the background: an MCP tool call must not block for as long as
 	// someone takes to find their phone.
-	void approval()
-		.then((session) => {
-			saveSession({
-				walletAddress: session.address,
-				createdAt: new Date().toISOString(),
-				type: "walletconnect",
-				wcTopic: session.topic,
-			});
-			pairings.set(pairingId, { status: "connected", address: session.address });
-		})
-		.catch((error: unknown) => {
-			pairings.set(pairingId, {
-				status: "failed",
-				error: error instanceof Error ? error.message : String(error),
-			});
-		});
+	void approved().then(
+		(address) => pairings.set(pairingId, { status: "connected", address }),
+		(error: unknown) =>
+			pairings.set(pairingId, { status: "failed", error: explainError(error).message })
+	);
 
-	return { uri, qrDataUri: await renderQrDataUri(uri), pairingId };
+	return { uri, pairingId };
 }
 
-export async function handleGetConnectStatus({
-	pairingId,
-}: {
-	pairingId: string;
-}): Promise<{ status: ConnectStatus; address?: string; error?: string }> {
-	const state = pairings.get(pairingId);
-	if (!state) return { status: "unknown" };
-	return { ...state };
+/** "unknown" is not a state a pairing reaches: this process does not hold the id. */
+export async function handleGetConnectStatus({ pairingId }: { pairingId: string }) {
+	return pairings.get(pairingId) ?? { status: "unknown" as const };
 }
 
-export async function handleLogout() {
-	try {
-		await releaseWalletConnectSession();
-	} finally {
-		// The user asked to leave. Whatever became of the wallet's side, the
-		// local session goes — a teardown problem is still reported, but it
-		// never leaves them logged in.
-		clearSession();
-	}
-	return jsonResult({ ok: true, message: "Logged out. Session cleared." });
+export async function handleLogout(consent: Consent) {
+	await replaceSession(null, await agreeToLoss("Log out?", "fibx auth logout", consent));
+	return { ok: true, message: "Logged out. Session cleared." };
 }
