@@ -15,9 +15,10 @@ contract.
   nothing and still costs its fee. FibX left the gas limit to the wallet, and not every
   wallet leaves room over its own estimate. MetaMask leaves none on a network that you
   added yourself. FibX now sends its limit along, and the wallet can still change it.
-- On Base, a transaction gets 50% of room over the estimate instead of 20%, whichever way
-  FibX signs. A swap through several pools can need more by the time it is in a block. Gas
-  that is not used costs nothing there, but a `maxFee` rule is held against the whole limit.
+- Whichever way FibX signs, a transaction gets 50% of room over the estimate on Base and
+  30% on HyperEVM, instead of 20%. A swap through several pools can need more by the time
+  it is in a block. Gas that is not used costs nothing there, but a `maxFee` rule is held
+  against the whole limit.
 - On HyperEVM, many quotes and swaps ended with `ROUTE_REJECTED`. Fibrous names the output
   twice in a route, sometimes with a little more for the router than in the quote, and
   FibX wanted both to be equal. It now refuses only a route that names less than the quote.
