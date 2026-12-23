@@ -19,16 +19,23 @@ const KEY_FILE = join(paths.config, "encryption-key");
  * only thing that can decrypt session.json's private key, so a silent new key
  * turns a recoverable situation (restore the file, set the secret again) into
  * a lost one. Nothing is deleted on this path.
+ *
+ * `underSecret` is for a key that the key file has nothing to do with.
  */
-function undecryptable(reason: string, options?: { cause?: unknown }): FibxError {
+function undecryptable(
+	reason: string,
+	{ underSecret = false, cause }: { underSecret?: boolean; cause?: unknown } = {}
+): FibxError {
+	const wayOut = underSecret
+		? "Set FIBX_SESSION_SECRET to the secret the key was imported with, or import the key again with `fibx auth import`."
+		: `Restore the key file at ${KEY_FILE}, or set FIBX_SESSION_SECRET to the secret ` +
+			"the key was imported with — or import the key again with `fibx auth import` " +
+			"(if the key file is damaged, move it aside first).";
 	return new FibxError(
 		ErrorCode.DECRYPTION_FAILED,
-		`The stored private key cannot be decrypted: ${reason} Nothing was deleted. ` +
-			`Restore the key file at ${KEY_FILE}, or set FIBX_SESSION_SECRET to the secret ` +
-			"the key was imported with — or import the key again with `fibx auth import` " +
-			"(if the key file is damaged, move it aside first).",
-		{ keyFile: KEY_FILE },
-		options
+		`The stored private key cannot be decrypted: ${reason} Nothing was deleted. ${wayOut}`,
+		underSecret ? undefined : { keyFile: KEY_FILE },
+		{ cause }
 	);
 }
 
@@ -149,7 +156,9 @@ export function decryptPrivateKey(ciphertext: string): string {
 	if (ciphertext.startsWith(PASSPHRASE_PREFIX)) {
 		const [salt = "", body = ""] = ciphertext.slice(PASSPHRASE_PREFIX.length).split(":");
 		if (!env) {
-			throw undecryptable("it was encrypted with FIBX_SESSION_SECRET, which is not set.");
+			throw undecryptable("it was encrypted with FIBX_SESSION_SECRET, which is not set.", {
+				underSecret: true,
+			});
 		}
 		return open(body, keyFromPassphrase(env.secret, Buffer.from(salt, "hex")));
 	}
@@ -181,11 +190,12 @@ function open(hex: string, key: Buffer): string {
 		return decipher.update(ciphertext).toString("utf8") + decipher.final("utf8");
 	} catch (error) {
 		// GCM authenticates: a wrong key fails here rather than producing garbage.
+		const underSecret = envSecret() !== null;
 		throw undecryptable(
-			envSecret()
+			underSecret
 				? "FIBX_SESSION_SECRET is not the key it was encrypted with. If the key was imported without one, unset it."
 				: `the key file at ${KEY_FILE} is not the key it was encrypted with.`,
-			{ cause: error }
+			{ underSecret, cause: error }
 		);
 	}
 }

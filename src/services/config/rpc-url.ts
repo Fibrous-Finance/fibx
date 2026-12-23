@@ -6,14 +6,16 @@ import { configService } from "./config.js";
 const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
 
 /**
- * An RPC's URL, refused over plain HTTP: balances, gas prices and receipts are
- * whatever it says, and anyone on the path could answer for it.
+ * False for plain HTTP to another machine: balances, gas prices and receipts are
+ * whatever an endpoint says, and anyone on the path could answer for this one.
  */
+export const isPrivateRpc = ({ protocol, hostname }: URL): boolean =>
+	protocol === "https:" || (protocol === "http:" && LOOPBACK.includes(hostname));
+
 export function parseRpcUrl(url: string): URL {
 	if (!URL.canParse(url)) throw new FibxError(ErrorCode.VALIDATION_ERROR, "That is not a URL.");
 	const parsed = new URL(url);
-	const isLocal = parsed.protocol === "http:" && LOOPBACK.includes(parsed.hostname);
-	if (parsed.protocol === "https:" || isLocal) return parsed;
+	if (isPrivateRpc(parsed)) return parsed;
 	throw new FibxError(
 		ErrorCode.VALIDATION_ERROR,
 		"An RPC URL must start with https://. Plain http:// is only accepted for localhost."

@@ -12,6 +12,13 @@ if (!paths.config.startsWith(tmpdir())) throw new Error(`Not a test directory: $
 /** A key everybody has (Anvil's second account), so nobody keeps money on it. */
 export const WALLET_KEY: Hex = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 export const WALLET: Address = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+export const PASSPHRASE = "correct horse battery staple";
+/**
+ * WALLET_KEY under PASSPHRASE, as every version through 0.10 stored it. Never to be
+ * regenerated: what cannot open this cannot open the key of whoever upgrades.
+ */
+export const HASHED_KEY =
+	"9240859db0ac6fd379b2bfe553b61ad76a3be504bcc9492f6187b80e041176eafa0af53460dcca599e74d2cc0339110fc54dd0a9d5dd32ec0aec00e861cf9918ad39925960ad7855511e65a8b13e765ca4b78905b4713eeca1a3c40069a8";
 export const FRIEND: Address = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
 
 /** Signs in with the imported key, in the test's own config directory. */

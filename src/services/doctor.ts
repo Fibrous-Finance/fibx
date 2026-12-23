@@ -7,8 +7,10 @@ import { paths } from "../lib/config.js";
 import { explainError } from "../lib/explain-error.js";
 import { fetchJson } from "../lib/fetch.js";
 import { activityPath, readActivity } from "./activity/log.js";
-import { getPrivateKey, holdsImportedKey, isSessionExpired, loadSession } from "./auth/session.js";
+import { decryptPrivateKey } from "./auth/crypto.js";
+import { holdsImportedKey, isSessionExpired, loadSession } from "./auth/session.js";
 import { CHAIN_NAMES, getChainConfig, type ChainConfig } from "./chain/constants.js";
+import { isPrivateRpc } from "./config/rpc-url.js";
 import { checkHealth } from "./fibrous/health.js";
 import { readPolicyReport } from "./policy/report.js";
 
@@ -88,7 +90,9 @@ async function checkVersion(version: string): Promise<Finding> {
 		return warn(`${version}. Could not ask npm whether there is a newer one.`);
 	}
 	return isOlder(version, latest)
-		? warn(`${version}, and ${latest} is out. Update with \`npm install -g fibx@latest\`.`)
+		? warn(
+				`${version}, and ${latest} is out. Update with \`npm install -g fibx@latest\`, then restart your MCP client.`
+			)
 		: ok(`${version}, the latest release`);
 }
 
@@ -127,9 +131,14 @@ function checkSession(): Finding {
 				: "The Privy session has expired. Run `fibx auth login <email>`."
 		);
 	}
-	// Throws when the key on disk cannot be decrypted any more.
-	if (session.type === "private-key" && !getPrivateKey(session)) {
-		return fail("The session has no private key. Run `fibx auth import`.");
+	if (session.type === "private-key") {
+		const { encryptedPrivateKey, privateKey } = session;
+		if (!encryptedPrivateKey && !privateKey) {
+			return fail("The session has no private key. Run `fibx auth import`.");
+		}
+		// Throws when the key on disk cannot be decrypted any more. Not getPrivateKey,
+		// which also saves it anew, in a form that an older version cannot read.
+		if (encryptedPrivateKey) decryptPrivateKey(encryptedPrivateKey);
 	}
 	return ok(session.type);
 }
@@ -180,6 +189,11 @@ async function checkRpc(chain: ChainConfig): Promise<Finding> {
 				if (id !== chain.id) return { host, problem: `${host} serves chain ${id}` };
 				if (age > STALE_SECONDS) {
 					return { host, problem: `${host} is ${Math.round(age)} seconds behind` };
+				}
+				// `config set-rpc` takes no such endpoint. Through 0.10 it did.
+				if (!isPrivateRpc(new URL(url))) {
+					const problem = `${host} is asked over plain http, where anyone on the way can answer for it`;
+					return { host, ms, problem };
 				}
 				return { host, ms };
 			} catch {
