@@ -7,6 +7,8 @@ contract.
 
 ## [Unreleased]
 
+## [0.11.1] — 2026-12-23
+
 ### Changed
 
 - The MCP server runs on version 2 of the MCP SDK; version 1 gets no fixes after
