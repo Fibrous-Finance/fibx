@@ -7,6 +7,8 @@ contract.
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-23
+
 **Upgrade from any earlier version.** In 0.10.2 and before, the RPC endpoint could
 decide which chain a transaction was signed for; see Security.
 
@@ -18,7 +20,7 @@ decide which chain a transaction was signed for; see Security.
   itself, on all three signing paths.
 - **Network fees have a ceiling**: 0.005 ETH, 0.2 HYPE or 50 MON per transaction,
   or your own `<chain>.maxFee`. The fee is the endpoint's word, and no limit
-  covered it.
+  covered it. Over WalletConnect your wallet sets the fee, and this does not apply.
 - **FibX only approves the Fibrous router and the Aave pool**, both pinned, only
   signs swaps and Aave actions for the wallet itself, and signs nothing it cannot
   read, with or without a policy. The pool's address used to be asked of the RPC
@@ -310,7 +312,8 @@ decide which chain a transaction was signed for; see Security.
 See the [git history](https://github.com/Fibrous-Finance/fibx/commits/main)
 and the [npm versions](https://www.npmjs.com/package/fibx?activeTab=versions).
 
-[Unreleased]: https://github.com/Fibrous-Finance/fibx/compare/v0.10.2...HEAD
+[Unreleased]: https://github.com/Fibrous-Finance/fibx/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/Fibrous-Finance/fibx/compare/v0.10.2...v0.11.0
 [0.10.2]: https://github.com/Fibrous-Finance/fibx/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/Fibrous-Finance/fibx/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/Fibrous-Finance/fibx/compare/v0.8.2...v0.10.0

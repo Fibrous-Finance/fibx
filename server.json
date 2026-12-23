@@ -3,7 +3,7 @@
 	"name": "finance.fibrous/fibx",
 	"title": "FibX",
 	"description": "Swaps, transfers and portfolio on Base, HyperEVM and Monad, Aave V3 on Base, and the FibX app.",
-	"version": "0.10.2",
+	"version": "0.11.0",
 	"websiteUrl": "https://docs.fibrous.finance/fibx-agent",
 	"repository": {
 		"url": "https://github.com/Fibrous-Finance/fibx",
@@ -13,7 +13,7 @@
 		{
 			"registryType": "npm",
 			"identifier": "fibx",
-			"version": "0.10.2",
+			"version": "0.11.0",
 			"transport": {
 				"type": "stdio"
 			},

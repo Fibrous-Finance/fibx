@@ -1,6 +1,6 @@
 # Signing hardening
 
-Status: implemented on `quality/full-audit`. Written after a full audit of 0.10.2
+Status: implemented in 0.11.0. Written after a full audit of 0.10.2
 (security, Aave, widget, docs, consumers, competitors).
 
 ## Why
