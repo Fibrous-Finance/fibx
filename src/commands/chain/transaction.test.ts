@@ -45,7 +45,7 @@ describe("fibx tx-status", () => {
 			status,
 			from: wallet,
 			blockNumber: "1",
-			gasUsed: "60000",
+			gasUsed: String(network.sent[0]!.gas / 2n), // what FakeNetwork has it use
 			txHash: hash,
 			explorer: `https://basescan.org/tx/${hash}`,
 			chain: "base",

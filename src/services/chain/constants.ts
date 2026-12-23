@@ -77,10 +77,18 @@ export interface ChainConfig {
 	routerAddress: Address;
 	/**
 	 * Headroom over eth_estimateGas, in percent. A pool can cross one more tick
-	 * between the estimate and the block. Unused gas is refunded on Base and
-	 * HyperEVM; Monad charges the limit itself, so its margin is what it costs.
+	 * between the estimate and the block, or while someone looks for their phone:
+	 * within five minutes, real swaps came to need up to 56% more on Base, 11% on
+	 * HyperEVM and 2% on Monad (2026-12-23). Unused gas is refunded on the first
+	 * two; Monad charges the limit itself, so its margin is what it costs.
 	 */
 	gasMargin: number;
+	/**
+	 * What a block takes, where a large swap comes near it. More has to wait for
+	 * one of HyperEVM's big blocks, which an account must have asked for:
+	 * https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/dual-block-architecture
+	 */
+	blockGas?: bigint;
 	/**
 	 * The most one transaction may pay the network, in native units, unless the
 	 * policy's `maxFee` says otherwise. The fee is the RPC's word: without a
@@ -124,7 +132,7 @@ export const SUPPORTED_CHAINS: Record<ChainName, ChainConfig> = {
 		fibrousNetwork: "base",
 		routerAbi: baseRouterAbi,
 		routerAddress: FIBROUS_ROUTER,
-		gasMargin: 20,
+		gasMargin: 50,
 		maxFee: "0.005",
 		nativeReserve: "0.0001",
 	},
@@ -145,6 +153,7 @@ export const SUPPORTED_CHAINS: Record<ChainName, ChainConfig> = {
 		routerAbi: standardRouterAbi,
 		routerAddress: FIBROUS_ROUTER,
 		gasMargin: 20,
+		blockGas: 3_000_000n,
 		maxFee: "0.2",
 		nativeReserve: "0.005",
 	},

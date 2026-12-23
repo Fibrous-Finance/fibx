@@ -1,7 +1,13 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { parseEther, type Address, type Hex, type TransactionSerializedEIP1559 } from "viem";
+import {
+	numberToHex,
+	parseEther,
+	type Address,
+	type Hex,
+	type TransactionSerializedEIP1559,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { paths } from "../../lib/config.js";
 import { ErrorCode } from "../../lib/errors.js";
@@ -17,7 +23,7 @@ import {
 import { readActivity } from "../activity/log.js";
 import { requireSession, type Session } from "../auth/session.js";
 import { savePolicy } from "../policy/store.js";
-import { getChainConfig } from "./constants.js";
+import { CHAIN_NAMES, getChainConfig } from "./constants.js";
 import { createSigner } from "./signer.js";
 
 let network: FakeNetwork;
@@ -53,7 +59,6 @@ describe("what gets signed", () => {
 				to: FRIEND.toLowerCase(),
 				value: parseEther("0.1"),
 				nonce: 0,
-				gas: 120_000n, // the estimate and Base's 20% margin
 			}),
 		]);
 	});
@@ -117,6 +122,33 @@ describe("what gets signed", () => {
 		await expect(send()).rejects.toMatchObject({ code: ErrorCode.INSUFFICIENT_FUNDS });
 		expect(network.sent).toEqual([]);
 		expect(readActivity()).toEqual([]);
+	});
+});
+
+describe("the gas limit", () => {
+	/** Signs a transaction that takes this much now, and returns its limit. */
+	async function limitFor(needed: bigint, chain: string): Promise<bigint> {
+		network.on("eth_estimateGas", () => numberToHex(needed));
+		await send(1n, chain);
+		return network.sent[0]!.gas;
+	}
+
+	// What a swap takes changes with every block.
+	it.each(CHAIN_NAMES)("leaves room on %s", async (chain) => {
+		await expect(limitFor(1_000_000n, chain)).resolves.toBeGreaterThan(1_000_000n);
+	});
+
+	it("leaves little on Monad, which charges for all of it", async () => {
+		await expect(limitFor(1_000_000n, "monad")).resolves.toBeLessThan(1_100_000n);
+	});
+
+	it("does not outgrow a HyperEVM block that the transaction fits in", async () => {
+		await expect(limitFor(2_800_000n, "hyperevm")).resolves.toBe(3_000_000n);
+	});
+
+	// An account can have its transactions wait for a big block.
+	it("leaves room where the transaction is over a small block itself", async () => {
+		await expect(limitFor(3_200_000n, "hyperevm")).resolves.toBeGreaterThan(3_200_000n);
 	});
 });
 

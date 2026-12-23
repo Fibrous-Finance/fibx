@@ -19,6 +19,7 @@ interface WalletTransaction {
 	to?: Address;
 	value?: Hex;
 	data?: Hex;
+	gas?: Hex;
 }
 
 /** As long as the SDK gives one attempt to connect. */
