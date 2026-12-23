@@ -8,9 +8,9 @@ The [Code of Conduct](CODE_OF_CONDUCT.md) applies.
 
 ## Setup
 
-You need Node `^20.19.0 || >=22.12.0` and pnpm 10. That is a different range
-from the one users need (`engines` in `package.json`), because Vite and rolldown
-set their own.
+You need Node `^22.18.0 || ^24.11.0 || >=26.0.0` and pnpm 10. That is a different
+range from the one users need (`engines` in `package.json`), because the build
+tools set their own.
 
 ```bash
 git clone https://github.com/Fibrous-Finance/fibx.git
