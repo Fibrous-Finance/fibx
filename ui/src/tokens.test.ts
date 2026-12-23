@@ -48,6 +48,17 @@ describe("filterTokens", () => {
 		expect(filterTokens(LIST, "  ")).toHaveLength(4);
 	});
 
+	// The symbol has a letter no keyboard has.
+	it("finds USD₮0 under the name people type, and pins it", () => {
+		const list = [t("UBTC"), t("USD₮0"), t("AAVE")];
+		expect(filterTokens(list, "usdt").map((x) => x.symbol)).toEqual(["USD₮0"]);
+		expect(orderTokens(list, "hyperevm").map((x) => x.symbol)).toEqual([
+			"USD₮0",
+			"UBTC",
+			"AAVE",
+		]);
+	});
+
 	it("ranks a symbol prefix above a name match", () => {
 		const list = [t("AERO", "Aerodrome"), t("XAE", "aero-ish")];
 		expect(filterTokens(list, "ae").map((x) => x.symbol)).toEqual(["AERO", "XAE"]);

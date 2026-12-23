@@ -1,4 +1,4 @@
-import type { Policy, SessionKind } from "./types.js";
+import type { SessionKind } from "./types.js";
 
 export type ConnectStatus = {
 	status: "pending" | "connected" | "failed" | "unknown";
@@ -6,36 +6,19 @@ export type ConnectStatus = {
 	error?: string;
 };
 
-export type PollDecision =
-	{ action: "poll"; attempt: number } | { action: "stop" } | { action: "expired" };
-
-/** Roughly two minutes at one second per attempt. */
-export const MAX_POLL_ATTEMPTS = 120;
-
 /**
- * Pure so the polling rules are testable without a DOM or a timer. Only
- * "pending" is worth asking again about: connected is done, and failed and
- * unknown will not change by being asked twice.
+ * Every fibx tool answers with JSON in its last text block; a sentence about it
+ * can come first. It is decoded here and nowhere else, and fails loudly on
+ * anything else: an `undefined` would surface as a blank app with nothing to
+ * search for.
  */
-export function nextPoll(result: ConnectStatus, attempt: number): PollDecision {
-	if (result.status !== "pending") return { action: "stop" };
-	if (attempt >= MAX_POLL_ATTEMPTS) return { action: "expired" };
-	return { action: "poll", attempt: attempt + 1 };
-}
-
-type ToolResultLike = { content?: Array<{ type: string; text?: string }> };
-
-/**
- * Every fibx tool answers with a single text block holding JSON. Decode it in
- * one place, and fail loudly when the shape is not that — a silent `undefined`
- * would surface as a blank app with nothing to grep for.
- */
-export function parseToolJson<T>(result: ToolResultLike): T {
-	const text = result.content?.find((c) => c.type === "text")?.text;
+export function parseToolJson<T>(result: { content?: { type: string; text?: string }[] }): T {
+	const text = result.content?.filter((c) => c.type === "text").at(-1)?.text;
 	if (text === undefined) throw new Error("Tool result carried no text block");
 	return JSON.parse(text) as T;
 }
 
+/** A wallet address or a transaction hash, at a length that fits a line. */
 export function shortAddress(address: string): string {
 	return `${address.slice(0, 6)}…${address.slice(-4)}`;
 }
@@ -44,6 +27,8 @@ export function describeSession(kind: SessionKind): {
 	label: string;
 	approvesPerTransaction: boolean;
 	policyIsOnlyBound: boolean;
+	/** What ending it does, besides signing out. */
+	ending: string;
 } {
 	switch (kind) {
 		case "walletconnect":
@@ -51,38 +36,21 @@ export function describeSession(kind: SessionKind): {
 				label: "Your own wallet, over WalletConnect",
 				approvesPerTransaction: true,
 				policyIsOnlyBound: false,
+				ending: "Your wallet is disconnected. Pair it again to sign from it.",
 			};
 		case "privy":
 			return {
 				label: "A Privy wallet",
 				approvesPerTransaction: false,
 				policyIsOnlyBound: false,
+				ending: "The wallet stays with Privy. Sign in by email again to use it.",
 			};
 		case "private-key":
 			return {
 				label: "A private key on this machine",
 				approvesPerTransaction: false,
 				policyIsOnlyBound: true,
+				ending: "The imported key is deleted from this machine. Without a copy of it somewhere else, this wallet and everything in it are lost.",
 			};
 	}
-}
-
-export type PolicyRow = { rule: string; value: string };
-
-/**
- * One row per rule, named exactly as `fibx policy set` names them, so the edit
- * form can send the row back through set_policy_rule unchanged.
- */
-export function policyRows(policy: Policy): PolicyRow[] {
-	const rows: PolicyRow[] = [];
-	if (policy.expiry) rows.push({ rule: "expiry", value: policy.expiry });
-	if (policy.allowedChains)
-		rows.push({ rule: "allowedChains", value: policy.allowedChains.join(",") });
-	for (const [chain, v] of Object.entries(policy.maxValue ?? {})) {
-		rows.push({ rule: `${chain}.maxValue`, value: v });
-	}
-	for (const [chain, list] of Object.entries(policy.allowedDestinations ?? {})) {
-		rows.push({ rule: `${chain}.allowedDestinations`, value: list.join(",") });
-	}
-	return rows;
 }

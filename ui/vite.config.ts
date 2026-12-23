@@ -27,5 +27,10 @@ export default defineConfig({
 	root: "ui",
 	plugins: [zodEnglishOnlyVite, moduleList(), viteSingleFile()],
 	oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
-	build: { outDir: "dist", emptyOutDir: true },
+	build: {
+		outDir: "dist",
+		emptyOutDir: true,
+		// One file has no chunks to preload.
+		modulePreload: false,
+	},
 });

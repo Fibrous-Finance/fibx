@@ -1,7 +1,9 @@
 {
 	"chain": "base",
+	"native": { "symbol": "ETH", "reserve": "0.0001" },
 	"auth": {
 		"authenticated": false,
+		"sessionExpired": false,
 		"walletAddress": null,
 		"sessionType": null,
 		"chain": "base",
@@ -12,7 +14,7 @@
 	"policy": {
 		"state": "absent",
 		"path": "/Users/dev/Library/Preferences/fibx-nodejs/policy.json",
-		"message": "No policy file found — signing is unrestricted."
+		"message": "No signing policy is set — nothing limits what this wallet will sign."
 	},
 	"terms": null,
 	"quote": null,

@@ -1,180 +1,192 @@
 import { describe, expect, it } from "vitest";
-import { canSwap, initialState, isLocked, transition, type State } from "./machine.js";
+import {
+	initialState,
+	isInFlight,
+	isLocked,
+	transition,
+	unacceptedImpact,
+	type Event,
+	type State,
+} from "./machine.js";
 import type { Explained } from "./errors.js";
-import type { QuoteResult } from "./quote.js";
-import type { SimulateResult } from "./types.js";
+import { quote, simulation, swapTx, WALLET } from "./test-utils.js";
 
-const TERMS = { from: "ETH", to: "USDC", amount: "0.001", slippage: 0.5 };
-const QUOTE = {
-	input: "0.001 ETH",
-	output: "~2.45 USDC",
-	rate: "1 ETH ≈ 2450 USDC",
-	chain: "base",
-	slippage: "0.5%",
-	router: "0xr",
-	quote: {
-		fromToken: "ETH",
-		toToken: "USDC",
-		inputAmount: "0.001",
-		outputAmount: "2.45",
-		minReceived: "2.43",
-		slippage: 0.5,
-		usdIn: 2.45,
-		usdOut: 2.45,
-		priceImpact: 0.02,
-		route: [],
-		routerAddress: "0xr",
-		chain: "base",
-	},
-} satisfies QuoteResult;
-const SIM: SimulateResult = {
-	success: true,
-	mode: "SIMULATION (no TX sent)",
-	amountIn: "0.001",
-	amountOut: "2.45",
-	tokenIn: "ETH",
-	tokenOut: "USDC",
-	chain: "base",
-	requiresApproval: false,
-};
-const TX = { txHash: "0xabc", explorer: "https://x/tx/0xabc" };
-// The machine never re-explains: whatever `explainError` produced at the catch
-// site is what `failed` holds. These stand in for one.
-const REJECTED: Explained = {
-	title: "Rejected in your wallet",
-	detail: "Nothing was sent.",
-	severity: "warning",
-};
-const SHORT: Explained = { title: "Insufficient balance", severity: "error" };
+const TERMS = { from: "ETH", to: "USDC", amount: "1", slippage: 0.5 };
+const TX = swapTx();
+const EXPLAINED: Explained = { title: "It failed", severity: "error" };
 
-function quoted(): State {
-	return transition(initialState(TERMS), { type: "QUOTE_ARRIVED", quote: QUOTE });
+const arrived = (over = {}): Event => ({ type: "QUOTE_ARRIVED", quote: quote(over), at: 1 });
+const simulated = (over = {}): Event => ({
+	type: "SIMULATED",
+	sim: simulation(over),
+	wallet: WALLET,
+});
+
+/** The state after these events, each of which has to apply. */
+function after(...events: Event[]): State {
+	return events.reduce((state, ev) => {
+		const next = transition(state, ev);
+		if (next === state) throw new Error(`${ev.type} did not apply to ${state.kind}`);
+		return next;
+	}, initialState(TERMS));
 }
-function simulated(): State {
-	return transition(transition(quoted(), { type: "SIMULATE" }), { type: "SIMULATED", sim: SIM });
-}
-function broadcast(): State {
-	return transition(transition(simulated(), { type: "SWAP" }), {
-		type: "BROADCAST",
-		...TX,
-		amounts: { amountIn: "0.001", amountOut: "2.45", tokenIn: "ETH", tokenOut: "USDC" },
-	});
-}
+const TO_SWAP: Event[] = [arrived(), { type: "SIMULATE" }, simulated(), { type: "SWAP" }];
+const SENT: Event[] = [...TO_SWAP, { type: "BROADCAST", tx: TX }];
+const LOST = { type: "SWAP_UNKNOWN", tx: TX, reason: "No answer." } satisfies Event;
 
-describe("the happy path", () => {
-	it("starts editing with the given terms and no quote", () => {
-		const s = initialState(TERMS);
-		expect(s.kind).toBe("editing");
-		expect(s.terms).toEqual(TERMS);
-		expect(canSwap(s)).toBe(false);
-	});
-
-	it("becomes quoted when a quote arrives", () => {
-		expect(quoted().kind).toBe("quoted");
-	});
-
-	// Swap is gated on a simulate that succeeded for exactly these terms: the
-	// two-transactions disclosure lives only in the simulate result.
-	it("unlocks Swap only after a successful simulate", () => {
-		expect(canSwap(quoted())).toBe(false);
-		expect(canSwap(simulated())).toBe(true);
-	});
-
-	it("reaches confirmed on a confirmed receipt", () => {
-		const s = transition(broadcast(), {
-			type: "RECEIPT",
-			status: "confirmed",
-			blockNumber: "1",
-		});
+describe("the way to a swap", () => {
+	it("goes through a quote and a simulation, and ends on a receipt", () => {
+		const s = after(...SENT, { type: "RECEIPT", tx: TX, status: "confirmed" });
 		expect(s.kind).toBe("confirmed");
+	});
+
+	// What an approval costs, and whether the swap would fail at all, are known
+	// only from the simulation.
+	it("cannot skip the simulation", () => {
+		const quoted = after(arrived());
+		expect(transition(quoted, { type: "SWAP" })).toBe(quoted);
+	});
+
+	it.each([
+		["a change of terms", { type: "TERMS_CHANGED", terms: { ...TERMS, amount: "2" } }],
+		["a new quote", arrived()],
+	] satisfies [string, Event][])("starts over from the simulation after %s", (_what, ev) => {
+		const s = after(arrived(), { type: "SIMULATE" }, simulated(), ev);
+		expect(transition(s, { type: "SWAP" })).toBe(s);
+	});
+
+	it("takes the listed symbols from the quote, which is how balances are keyed", () => {
+		const s = transition(initialState({ ...TERMS, from: "eth", to: "usdc" }), arrived());
+		expect(s.terms).toMatchObject({ from: "ETH", to: "USDC" });
 	});
 });
 
-describe("invalidation", () => {
-	it("any change to the terms after a simulate returns to editing and locks Swap", () => {
-		const s = transition(simulated(), {
-			type: "TERMS_CHANGED",
-			terms: { ...TERMS, amount: "1" },
-		});
-		expect(s.kind).toBe("editing");
-		expect(canSwap(s)).toBe(false);
+describe("a high price impact", () => {
+	const HIGH = { priceImpact: 17.21 };
+
+	it("stops both steps until it is accepted", () => {
+		const quoted = after(arrived(HIGH));
+		expect(unacceptedImpact(quoted)).toBe(17.21);
+		expect(transition(quoted, { type: "SIMULATE" })).toBe(quoted);
+
+		const surprised = after(arrived(), { type: "SIMULATE" }, simulated(HIGH));
+		expect(transition(surprised, { type: "SWAP" })).toBe(surprised);
 	});
 
-	it("a new quote after a simulate returns to quoted, not simulated", () => {
-		const s = transition(simulated(), { type: "QUOTE_ARRIVED", quote: QUOTE });
-		expect(s.kind).toBe("quoted");
-		expect(canSwap(s)).toBe(false);
+	it.each([
+		["the same", 17.21, 17.21, true],
+		["a smaller one", 17.21, 9, true],
+		["one that rounds to the same limit", 17.21, 17.9, true],
+		["a larger one", 17.21, 18.1, false],
+		["one that is not known", 17.21, null, false],
+		["a known one, after an unknown", null, 60, false],
+	])("covers %s once accepted, or asks again", (_what, accepted, next, covered) => {
+		const s = after(
+			arrived({ priceImpact: accepted }),
+			{ type: "IMPACT_ACCEPTED" },
+			arrived({ priceImpact: next })
+		);
+		expect(unacceptedImpact(s) === null).toBe(covered);
+	});
+
+	it("is forgotten with the terms it was accepted for", () => {
+		const s = after(
+			arrived(HIGH),
+			{ type: "IMPACT_ACCEPTED" },
+			{ type: "TERMS_CHANGED", terms: TERMS },
+			arrived(HIGH)
+		);
+		expect(unacceptedImpact(s)).toBe(17.21);
+	});
+
+	it("is not asked about for a wrap, which is one for one", () => {
+		const wrap = {
+			input: "1 ETH",
+			output: "1 WETH",
+			rate: "1 ETH = 1 WETH",
+			chain: "base",
+			operation: "wrap" as const,
+		};
+		const s = after({ type: "QUOTE_ARRIVED", quote: wrap, at: 1 });
+		expect(unacceptedImpact(s)).toBeNull();
 	});
 });
 
 describe("locking", () => {
-	// A hash exists and never resolved. Nothing may leave this state: a
-	// re-quote or a second simulate would silently re-arm Swap on a transaction
-	// that may already be in flight.
-	it("unknown is terminal — ignores every event", () => {
-		const unknown = transition(broadcast(), { type: "POLL_EXPIRED" });
-		expect(unknown.kind).toBe("unknown");
-		expect(isLocked(unknown)).toBe(true);
+	it("holds the card while a call is out, and only the form once it is lost", () => {
+		for (const length of [2, 4, 5]) {
+			const s = after(...SENT.slice(0, length));
+			expect([isInFlight(s), isLocked(s)]).toEqual([true, true]);
+		}
+		const unknown = after(...TO_SWAP, LOST);
+		expect([isInFlight(unknown), isLocked(unknown)]).toEqual([false, true]);
+	});
+
+	// A new quote or a second simulation would arm Swap again, on a transaction
+	// that may still land.
+	it("lets nothing on the form out of an unresolved swap", () => {
+		const unknown = after(...TO_SWAP, LOST);
 		for (const ev of [
 			{ type: "TERMS_CHANGED", terms: TERMS },
-			{ type: "QUOTE_ARRIVED", quote: QUOTE },
+			arrived(),
+			{ type: "QUOTE_FAILED", explained: EXPLAINED },
 			{ type: "SIMULATE" },
 			{ type: "SWAP" },
-		] as const) {
+			{ type: "CALL_FAILED", explained: EXPLAINED },
+			{ type: "BROADCAST", tx: TX },
+		] satisfies Event[]) {
 			expect(transition(unknown, ev)).toBe(unknown);
 		}
 	});
 
-	it("locks while simulating, swapping and broadcast", () => {
-		expect(isLocked(transition(quoted(), { type: "SIMULATE" }))).toBe(true);
-		expect(isLocked(transition(simulated(), { type: "SWAP" }))).toBe(true);
-		expect(isLocked(broadcast())).toBe(true);
+	// The form may be on another swap by the time an answer comes.
+	it.each([
+		["a receipt", { type: "RECEIPT", tx: TX, status: "confirmed" }, "confirmed"],
+		["what a look found", { type: "CHECKED", tx: TX, note: "Pending." }, "unknown"],
+		[
+			"proof that it was not sent",
+			{ type: "NEVER_SENT", tx: TX, explained: EXPLAINED },
+			"failed",
+		],
+	] satisfies [string, Event, string][])(
+		"takes %s for its own attempt only",
+		(_what, ev, next) => {
+			const unknown = after(...TO_SWAP, LOST);
+			const other = { ...ev, tx: swapTx({ pressedAt: 2 }) };
+			expect(transition(unknown, other)).toBe(unknown);
+			const s = transition(unknown, ev);
+			expect(s).not.toBe(unknown);
+			expect(s.kind).toBe(next);
+		}
+	);
+
+	it("keeps a hash that a look has found", () => {
+		const unknown = after(...TO_SWAP, { ...LOST, tx: swapTx({ hash: undefined }) });
+		const s = transition(unknown, { type: "CHECKED", tx: TX, note: "Pending." });
+		expect(s).toMatchObject({ kind: "unknown", tx: { hash: "0xabc" }, note: "Pending." });
 	});
 
-	it("a terms change while locked is ignored", () => {
-		const b = broadcast();
-		expect(transition(b, { type: "TERMS_CHANGED", terms: { ...TERMS, amount: "9" } })).toBe(b);
-	});
-
-	// Confirmed and reverted are done. Editing again starts a new swap and is
-	// allowed; the old hash is simply gone from the state.
-	it("confirmed and reverted unlock on a terms change", () => {
-		const confirmed = transition(broadcast(), {
-			type: "RECEIPT",
-			status: "confirmed",
-			blockNumber: "1",
-		});
-		const next = transition(confirmed, { type: "TERMS_CHANGED", terms: TERMS });
-		expect(next.kind).toBe("editing");
+	it("leaves a settled swap only for a new start", () => {
+		const done = after(...SENT, { type: "RECEIPT", tx: TX, status: "reverted" });
+		expect(transition(done, { type: "SIMULATE" })).toBe(done);
+		expect(transition(done, { type: "TERMS_CHANGED", terms: TERMS }).kind).toBe("editing");
 	});
 });
 
-describe("failure", () => {
-	it("a simulate failure is not after a swap attempt", () => {
-		const s = transition(transition(quoted(), { type: "SIMULATE" }), {
-			type: "SIMULATE_FAILED",
-			explained: SHORT,
-		});
-		expect(s.kind).toBe("failed");
-		expect(s.kind === "failed" && s.afterSwapAttempt).toBe(false);
+describe("failing", () => {
+	it("keeps the quote, so that the form still draws and can try it again", () => {
+		const s = after(
+			arrived(),
+			{ type: "SIMULATE" },
+			{ type: "CALL_FAILED", explained: EXPLAINED }
+		);
+		expect(s).toMatchObject({ kind: "failed", explained: EXPLAINED });
+		expect(transition(s, { type: "SIMULATE" }).kind).toBe("simulating");
 	});
 
-	// The approval leg may already be on chain when the swap leg throws.
-	it("a swap failure is after a swap attempt", () => {
-		const s = transition(transition(simulated(), { type: "SWAP" }), {
-			type: "SWAP_FAILED",
-			explained: REJECTED,
-		});
-		expect(s.kind === "failed" && s.afterSwapAttempt).toBe(true);
-		// The explanation travels whole. Nothing re-derives it downstream.
-		expect(s.kind === "failed" && s.explained).toBe(REJECTED);
-	});
-
-	it("failed keeps the quote so the form still draws", () => {
-		const s = transition(transition(quoted(), { type: "SIMULATE" }), {
-			type: "SIMULATE_FAILED",
-			explained: SHORT,
-		});
-		expect(s.kind === "failed" && s.quote).toEqual(QUOTE);
+	it("follows a swap that a simulation found already sent, or lost", () => {
+		const simulating = after(arrived(), { type: "SIMULATE" });
+		expect(transition(simulating, { type: "BROADCAST", tx: TX }).kind).toBe("broadcast");
+		expect(isLocked(transition(simulating, LOST))).toBe(true);
 	});
 });

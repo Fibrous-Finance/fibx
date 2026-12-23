@@ -1,18 +1,52 @@
 {
 	"chain": "base",
+	"native": {
+		"symbol": "ETH",
+		"reserve": "0.0001"
+	},
 	"auth": {
 		"authenticated": true,
+		"sessionExpired": false,
 		"walletAddress": "0x0363000000000000000000000000000000003d44",
 		"sessionType": "walletconnect",
 		"chain": "base",
 		"requiresApprovalPerTransaction": true,
 		"fibrousStatus": "ok"
 	},
-	"balances": { "ETH": "0.0002" },
+	"balances": {
+		"ETH": "0.012345678901234567",
+		"USDC": "25"
+	},
 	"policy": {
 		"state": "active",
 		"path": "/Users/dev/Library/Preferences/fibx-nodejs/policy.json",
-		"rules": { "maxValue": { "base": "0.05" } }
+		"rules": {},
+		"lines": [
+			{
+				"rule": "allowedChains",
+				"values": ["base", "monad"]
+			},
+			{
+				"rule": "base.maxValue",
+				"values": ["0.05"]
+			},
+			{
+				"rule": "base.dailyValue",
+				"values": ["0.2"],
+				"used": "0.05"
+			},
+			{
+				"rule": "base.maxToken.USDC",
+				"values": ["500"]
+			},
+			{
+				"rule": "base.allowedRecipients",
+				"values": [
+					"0x1111000000000000000000000000000000001111",
+					"0x2222000000000000000000000000000000002222"
+				]
+			}
+		]
 	},
 	"terms": null,
 	"quote": null,

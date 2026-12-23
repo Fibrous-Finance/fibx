@@ -2,34 +2,34 @@ import type { TokenInfo } from "./types.js";
 
 /**
  * Pinned at the top of the picker, per chain. A wish list: a symbol Fibrous
- * does not serve on that chain is skipped, not invented.
+ * does not serve there is skipped, not invented.
  */
-export const POPULAR: Record<string, readonly string[]> = {
+const POPULAR: Record<string, readonly string[]> = {
 	base: ["ETH", "WETH", "USDC", "cbBTC", "DAI", "USDbC"],
-	hyperevm: ["HYPE", "WHYPE", "USDC", "USDT", "UBTC", "UETH"],
-	monad: ["MON", "WMON", "USDC", "USDT", "WETH", "WBTC"],
+	hyperevm: ["HYPE", "WHYPE", "USDC", "USDT0", "UBTC", "UETH"],
+	monad: ["MON", "WMON", "USDC", "USDT0", "WETH", "WBTC"],
 };
 
+/** As typed on a keyboard: USD₮0 is USDT0. The server reads symbols the same way. */
+const typed = (s: string) => s.toLowerCase().replaceAll("₮", "t");
+
 export function orderTokens(list: readonly TokenInfo[], chain: string): TokenInfo[] {
-	const pins = POPULAR[chain] ?? [];
-	const bySymbol = new Map(list.map((t) => [t.symbol.toUpperCase(), t]));
-	const pinned = pins
-		.map((s) => bySymbol.get(s.toUpperCase()))
-		.filter((t): t is TokenInfo => t !== undefined);
-	const pinnedSet = new Set(pinned.map((t) => t.symbol.toUpperCase()));
+	const pinned = (POPULAR[chain] ?? [])
+		.map((symbol) => list.find((t) => typed(t.symbol) === typed(symbol)))
+		.filter((t) => t !== undefined);
 	const rest = list
-		.filter((t) => !pinnedSet.has(t.symbol.toUpperCase()))
+		.filter((t) => !pinned.includes(t))
 		.sort((a, b) => a.symbol.localeCompare(b.symbol));
 	return [...pinned, ...rest];
 }
 
 /** Client-side; a few hundred tokens is not a search problem. */
 export function filterTokens(list: readonly TokenInfo[], query: string): TokenInfo[] {
-	const q = query.trim().toLowerCase();
+	const q = typed(query.trim());
 	if (!q) return [...list];
 	const score = (t: TokenInfo): number => {
-		const s = t.symbol.toLowerCase();
-		const n = t.name.toLowerCase();
+		const s = typed(t.symbol);
+		const n = typed(t.name);
 		if (s === q) return 0;
 		if (s.startsWith(q)) return 1;
 		if (n.startsWith(q)) return 2;
