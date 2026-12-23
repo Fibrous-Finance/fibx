@@ -260,6 +260,7 @@ Tools that sign send progress notifications to a client that asks for them, at e
 | Problem                            | Try                                                                                  |
 | ---------------------------------- | ------------------------------------------------------------------------------------ |
 | The server does not start          | Node.js 20.17+, 22.13+ or 24+, and `npx -y fibx --version`                           |
+| It is an old version               | `npm install -g fibx@latest`, then restart the client: `npx` prefers a global fibx   |
 | The app does not appear, or is old | The host does not render MCP Apps; or quit it fully, since the server starts with it |
 | Rate limits                        | `npx fibx config set-rpc <chain> <url>` in a terminal, with an endpoint of your own  |
 | A pairing never connects           | The chain has to be in the wallet already. Check `FIBX_WC_PROJECT_ID` if you set one |

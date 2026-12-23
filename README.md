@@ -23,6 +23,8 @@ npm install -g fibx      # or install it
 
 Needs Node.js 20.17+, 22.13+ or 24+. `fibx doctor` checks the installation, and `fibx completion zsh` (or `bash`, `fish`) prints a completion script.
 
+To update, run `npm install -g fibx@latest` and restart your MCP client, which keeps running the version it started. `npx fibx` picks up a new release by itself, except where FibX is installed globally: then it runs that one.
+
 ## First swap
 
 ```bash
@@ -162,7 +164,7 @@ What FibX checks itself, whoever asks for the transaction:
 - **It signs only what it built.** FibX sets the chain, the recipient, the amount and the calldata itself, whatever an endpoint answers. A route from the API is compared with the request, and what comes back from Privy has to be the transaction that was sent there, byte for byte.
 - **It does not take a list's word for a token.** The token's own contract has to agree on the symbol and the decimals.
 - **It does not take an RPC's word for a fee**, and refuses one over the limit.
-- **It simulates first.** A transaction that would revert is not sent.
+- **It simulates first**, at the fee it signs. A transaction that would revert is not sent.
 - **It never calls a sent transaction failed.** If the outcome is unknown, it says so and gives the hash.
 
 What it trusts: the Fibrous API for routes and prices, the RPC endpoints for balances, receipts and Aave's markets, Privy and fibx-server on that path, and your machine.

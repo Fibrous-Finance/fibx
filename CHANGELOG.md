@@ -12,6 +12,20 @@ contract.
 **Upgrade from any earlier version.** In 0.10.2 and before, the RPC endpoint could
 decide which chain a transaction was signed for; see Security.
 
+### Upgrading
+
+- Run `npm install -g fibx@latest`, then restart every MCP client that uses FibX: a
+  server keeps running the version it started with. A client that starts `npx fibx`
+  gets the new version by itself only where FibX is not installed globally.
+- **Do not leave an older version running beside this one.** It cannot read a policy
+  that has one of the new rules. It then signs nothing, but still lets an agent delete
+  that policy. What it sends is not in `fibx history`, does not count towards a daily
+  limit, and can take the nonce of a transaction that this version is sending.
+- **Going back to 0.10.2 has two limits.** It refuses to sign under a policy with a new
+  rule. And a key imported under a passphrase in `FIBX_SESSION_SECRET` is saved anew at
+  its first transaction, in a form that 0.10.2 cannot read: it then asks you to log in,
+  and logging in deletes the key. Keep a copy of the key.
+
 ### Security
 
 - **An RPC endpoint can no longer change what is signed.** Transactions were
@@ -43,11 +57,12 @@ decide which chain a transaction was signed for; see Security.
 - What comes back from fibx-server has to be the transaction that was sent to be
   signed, byte for byte.
 - `config set-rpc` takes HTTPS only (or localhost), and only an endpoint that
-  serves that chain. Tool results and errors show RPC URLs up to the host: the
-  rest is often an API key.
+  serves that chain. One that an older version saved stays in use, and `fibx doctor`
+  names it. Tool results and errors show RPC URLs up to the host: the rest is often
+  an API key.
 - A passphrase in `FIBX_SESSION_SECRET` is stretched with scrypt and a salt. It
-  was hashed once. An imported key saved the old way is upgraded when it is next
-  used.
+  was hashed once. An imported key saved the old way is saved anew when it next
+  signs.
 - Names, messages and errors from outside lose their control and bidirectional
   characters before they reach a terminal or a model.
 - `session.json` and `config.json`, which older versions left readable to every user
@@ -158,6 +173,9 @@ decide which chain a transaction was signed for; see Security.
 - **Sending a token works** with an imported key and with a Privy wallet. FibX
   asked the public RPC endpoint to sign the transfer, which no public endpoint
   does.
+- **A transaction is simulated at the fee it is signed with.** Some pools turn down a
+  high priority fee. FibX did not name one when it simulated, so a swap could pass and
+  then revert on the chain.
 - **A lost reply is no longer a failed transaction.** If the network does not
   confirm receiving a transaction, FibX looks for it, and otherwise reports
   `TX_UNCONFIRMED` with its hash. It used to say "RPC server error — please retry",
