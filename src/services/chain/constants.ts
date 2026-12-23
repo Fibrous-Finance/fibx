@@ -78,9 +78,10 @@ export interface ChainConfig {
 	/**
 	 * Headroom over eth_estimateGas, in percent. A pool can cross one more tick
 	 * between the estimate and the block, or while someone looks for their phone:
-	 * within five minutes, real swaps came to need up to 56% more on Base, 11% on
-	 * HyperEVM and 2% on Monad (2026-12-23). Unused gas is refunded on the first
-	 * two; Monad charges the limit itself, so its margin is what it costs.
+	 * on 2026-12-23, one real swap in three needed more within two minutes, by up
+	 * to 56% on Base, 25% on HyperEVM and 2% on Monad. Unused gas is refunded on
+	 * the first two, though a high limit is harder to fit into a HyperEVM block;
+	 * Monad charges the limit itself, so its margin is what it costs.
 	 */
 	gasMargin: number;
 	/**
@@ -152,7 +153,7 @@ export const SUPPORTED_CHAINS: Record<ChainName, ChainConfig> = {
 		fibrousNetwork: "hyperevm",
 		routerAbi: standardRouterAbi,
 		routerAddress: FIBROUS_ROUTER,
-		gasMargin: 20,
+		gasMargin: 30,
 		blockGas: 3_000_000n,
 		maxFee: "0.2",
 		nativeReserve: "0.005",
