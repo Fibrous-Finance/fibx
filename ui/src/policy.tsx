@@ -356,7 +356,9 @@ function RuleForm({
 				<input
 					ref={valueField}
 					class="field mono"
-					type={kind === "expiry" ? "date" : "text"}
+					{...(kind === "expiry"
+						? ({ type: "date" } as const)
+						: ({ type: "text" } as const))}
 					aria-label="Value"
 					aria-describedby="rule-bounds"
 					placeholder={example}

@@ -199,7 +199,7 @@ export function useSwap({
 	const missed = useRef<Promise<Signed[] | null>>(Promise.resolve([]));
 
 	const alive = useRef(true);
-	const debounce = useRef<ReturnType<typeof setTimeout>>();
+	const debounce = useRef<ReturnType<typeof setTimeout>>(undefined);
 	const newestQuote = useRef(0);
 	const idleRefreshes = useRef(0);
 	/** The hashes of the swaps this card has shown the end of. */

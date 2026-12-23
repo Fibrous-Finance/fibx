@@ -13,8 +13,28 @@ updates:
       commit-message:
           prefix: build
       groups:
+          # Apart from the rest: a new version is tried with a real phone first.
+          walletconnect:
+              patterns: ["@walletconnect/*"]
           minor-and-patch:
               update-types: [minor, patch]
+      ignore:
+          # The next majors need Node 22 at run time, and FibX runs on 20.17.
+          - dependency-name: "@inquirer/*"
+            update-types: ["version-update:semver-major"]
+          - dependency-name: chalk
+            update-types: ["version-update:semver-major"]
+          - dependency-name: commander
+            update-types: ["version-update:semver-major"]
+          - dependency-name: ora
+            update-types: ["version-update:semver-major"]
+          # Follows the lowest Node that FibX runs on, so that tsc refuses what is
+          # not there yet.
+          - dependency-name: "@types/node"
+            update-types: ["version-update:semver-major"]
+          # typescript-eslint takes nothing from 6.1 on.
+          - dependency-name: typescript
+            update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
     - package-ecosystem: github-actions
       directory: /
