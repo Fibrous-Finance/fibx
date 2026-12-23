@@ -118,6 +118,12 @@ export function verifyRoute(
 
 const SLIPPAGE_SCALE = 100_000_000n; // slippage percent × 10⁶, over 100 × 10⁶
 
+/** What is left of an amount when slippage takes the most it may, rounded down. */
+export function lessSlippage(amount: bigint, slippage: number): bigint {
+	const slip = BigInt(Math.round(slippage * 1_000_000));
+	return (amount * (SLIPPAGE_SCALE - slip)) / SLIPPAGE_SCALE;
+}
+
 /**
  * Checks, locally, that the calldata is the swap that was asked for.
  *
@@ -131,8 +137,10 @@ const SLIPPAGE_SCALE = 100_000_000n; // slippage percent × 10⁶, over 100 × 1
  *   literal comparison would refuse every native swap.
  * - amount_in equals the requested amount, and destination the requested one
  *   (case-insensitively; the API echoes the request's letter case).
- * - amount_out equals the quoted output. The contract does not enforce it, but
- *   the policy's maxSlippage is measured from it.
+ * - amount_out is not below the quoted output. On Base and HyperEVM the router
+ *   pays the wallet no more than this, whatever the pools give, and the policy's
+ *   maxSlippage is measured from it. It may be above: one HyperEVM response in
+ *   six names up to 0.2% more here than it quotes (2026-12-23).
  * - min_received is not below the quoted output less the requested slippage.
  *   The API computes outputAmount × (1 − slippage/100) rounded up (1786442 at
  *   0.5% gives 1777510); this refuses only below the exact value rounded down,
@@ -173,17 +181,15 @@ function verifyMatchesRequest(
 	if (!same(r.destination, params.destination)) {
 		throw rejected(`it pays ${r.destination}, not ${params.destination}.`);
 	}
-	if (BigInt(r.amount_out) !== BigInt(data.route.outputAmount)) {
+	const quoted = BigInt(data.route.outputAmount);
+	if (BigInt(r.amount_out) < quoted) {
 		throw rejected(
-			`its calldata expects ${r.amount_out} base units, not the quoted ${data.route.outputAmount}.`
+			`its calldata expects ${r.amount_out} base units, less than the quoted ${quoted}.`
 		);
 	}
 
 	const slippage = params.slippage ?? DEFAULT_SLIPPAGE;
-	const quoted = BigInt(data.route.outputAmount);
-	const slip = BigInt(Math.round(slippage * 1_000_000));
-	const floor = (quoted * (SLIPPAGE_SCALE - slip)) / SLIPPAGE_SCALE - 1n;
-	if (BigInt(r.min_received) < floor) {
+	if (BigInt(r.min_received) < lessSlippage(quoted, slippage) - 1n) {
 		throw rejected(
 			`its minimum received, ${r.min_received}, is below the quoted ${quoted} less ${slippage}% slippage.`
 		);
