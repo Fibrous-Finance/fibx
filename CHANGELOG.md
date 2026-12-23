@@ -7,6 +7,23 @@ contract.
 
 ## [Unreleased]
 
+## [0.11.2] — 2026-12-23
+
+### Fixed
+
+- Over WalletConnect, a swap could run out of gas on the chain: it then changes
+  nothing and still costs its fee. FibX left the gas limit to the wallet, and not every
+  wallet leaves room over its own estimate. MetaMask leaves none on a network that you
+  added yourself. FibX now sends its limit along, and the wallet can still change it.
+- On Base, a transaction gets 50% of room over the estimate instead of 20%, whichever way
+  FibX signs. A swap through several pools can need more by the time it is in a block. Gas
+  that is not used costs nothing there, but a `maxFee` rule is held against the whole limit.
+- On HyperEVM, many quotes and swaps ended with `ROUTE_REJECTED`. Fibrous names the output
+  twice in a route, sometimes with a little more for the router than in the quote, and
+  FibX wanted both to be equal. It now refuses only a route that names less than the quote.
+- On HyperEVM, the room over the estimate no longer makes a large swap too big for a block
+  that it fits in.
+
 ## [0.11.1] — 2026-12-23
 
 ### Changed
@@ -350,7 +367,9 @@ decide which chain a transaction was signed for; see Security.
 See the [git history](https://github.com/Fibrous-Finance/fibx/commits/main)
 and the [npm versions](https://www.npmjs.com/package/fibx?activeTab=versions).
 
-[Unreleased]: https://github.com/Fibrous-Finance/fibx/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/Fibrous-Finance/fibx/compare/v0.11.2...HEAD
+[0.11.2]: https://github.com/Fibrous-Finance/fibx/compare/v0.11.1...v0.11.2
+[0.11.1]: https://github.com/Fibrous-Finance/fibx/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/Fibrous-Finance/fibx/compare/v0.10.2...v0.11.0
 [0.10.2]: https://github.com/Fibrous-Finance/fibx/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/Fibrous-Finance/fibx/compare/v0.10.0...v0.10.1
