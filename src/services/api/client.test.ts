@@ -136,6 +136,16 @@ describe("a server that cannot be reached", () => {
 		});
 	});
 
+	// It was reached, and may yet do what it was asked: the connection is fine.
+	it("is told apart from one that takes too long", async () => {
+		server.answer = () => Promise.reject(new DOMException("Too late", "TimeoutError"));
+
+		await expect(login()).rejects.toMatchObject({
+			code: ErrorCode.PRIVY_ERROR,
+			message: expect.stringMatching(/did not answer within 30 seconds.*Wait a minute/),
+		});
+	});
+
 	// How an MCP client passes on a setting its user left blank.
 	it("is not what an empty FIBX_API_URL means", async () => {
 		vi.stubEnv("FIBX_API_URL", "");

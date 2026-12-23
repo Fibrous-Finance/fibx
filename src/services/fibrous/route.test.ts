@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ErrorCode } from "../../lib/errors.js";
 import { FakeNetwork } from "../../testing/network.js";
 import { SUPPORTED_CHAINS } from "../chain/constants.js";
@@ -249,5 +249,17 @@ describe("getRouteAndCallData", () => {
 		await expect(getRouteAndCallData(PARAMS, BASE)).rejects.toMatchObject({
 			code: ErrorCode.ROUTE_NOT_FOUND,
 		});
+	});
+
+	// What it answers for a few wei. That came out as "Route fetch failed: HTTP 400".
+	it.each([
+		["No result found", ErrorCode.ROUTE_NOT_FOUND],
+		["amount must be a number", ErrorCode.FIBROUS_ERROR],
+	])("tells it from a request that is wrong: %s", async (message, code) => {
+		vi.stubGlobal("fetch", () =>
+			Promise.resolve(Response.json({ statusCode: 400, message }, { status: 400 }))
+		);
+
+		await expect(getRouteAndCallData(PARAMS, BASE)).rejects.toMatchObject({ code });
 	});
 });

@@ -190,6 +190,15 @@ function verifyMatchesRequest(
 	}
 }
 
+/** The API's words for it, which come with a 400. */
+const NO_ROUTE = /no result found/i;
+
+const noRoute = () =>
+	new FibxError(
+		ErrorCode.ROUTE_NOT_FOUND,
+		"No route found for this pair and amount. Try another amount."
+	);
+
 export async function getRouteAndCallData(
 	params: RouteParams,
 	chain: ChainConfig
@@ -205,20 +214,14 @@ export async function getRouteAndCallData(
 	try {
 		body = await fetchJson(url.toString());
 	} catch (error) {
-		throw new FibxError(
-			ErrorCode.FIBROUS_ERROR,
-			`Route fetch failed: ${error instanceof Error ? error.message : String(error)}`,
-			undefined,
-			{ cause: error }
-		);
+		const message = error instanceof Error ? error.message : String(error);
+		if (NO_ROUTE.test(message)) throw noRoute();
+		throw new FibxError(ErrorCode.FIBROUS_ERROR, `Route fetch failed: ${message}`, undefined, {
+			cause: error,
+		});
 	}
 
-	if (!foundSchema.safeParse(body).success) {
-		throw new FibxError(
-			ErrorCode.ROUTE_NOT_FOUND,
-			"No route found for this pair and amount. Try a smaller amount."
-		);
-	}
+	if (!foundSchema.safeParse(body).success) throw noRoute();
 	return verifyRoute(body, chain, params);
 }
 

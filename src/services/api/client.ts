@@ -68,9 +68,12 @@ async function request<T>(
 			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 		});
 	} catch (error) {
+		const isLate = error instanceof Error && error.name === "TimeoutError";
 		throw new FibxError(
 			ErrorCode.PRIVY_ERROR,
-			`Could not reach fibx-server at ${getBaseUrl()}. Check the connection and try again.`,
+			isLate
+				? `fibx-server at ${getBaseUrl()} did not answer within ${REQUEST_TIMEOUT_MS / 1000} seconds, and may still be at it. Wait a minute, then try again.`
+				: `Could not reach fibx-server at ${getBaseUrl()}. Check the connection and try again.`,
 			undefined,
 			{ cause: error }
 		);

@@ -29,7 +29,9 @@ export async function historyCommand({ json, limit, chain }: HistoryOptions): Pr
 			}
 			if (transactions.length === 0) {
 				const where = chain ? ` for ${chain}` : "";
-				console.log(`\n  FibX has signed nothing${where} on this machine yet.\n`);
+				console.log(
+					`\n  Nothing on record${where}. FibX records what it signs on this machine since version 0.11.0.\n`
+				);
 				return;
 			}
 			const rows = transactions.map((item) => [
