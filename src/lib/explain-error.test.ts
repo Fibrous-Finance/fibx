@@ -104,13 +104,16 @@ describe("a transaction the contract would refuse", () => {
 	});
 
 	// "exceeds allowance" is about gas here. It read as a missing approval.
-	it("is about gas when the node says so", async () => {
-		refuse("eth_estimateGas", -32000, "gas required exceeds allowance (0)");
+	it.each([
+		["the balance pays for", 0, ErrorCode.INSUFFICIENT_FUNDS, /native balance does not cover/],
+		["a block takes", 3_000_000, ErrorCode.SIMULATION_FAILED, /than one transaction may use/],
+	])("is about gas when it needs more than %s", async (_what, allowed, code, said) => {
+		refuse("eth_estimateGas", -32000, `gas required exceeds allowance (${allowed})`);
 
-		const { code, message } = explainError(await errorOf(simulate()));
-
-		expect(code).toBe(ErrorCode.SIMULATION_FAILED);
-		expect(message).toMatch(/more gas than the native balance/);
+		expect(explainError(await errorOf(simulate()))).toEqual({
+			code,
+			message: expect.stringMatching(said),
+		});
 	});
 });
 

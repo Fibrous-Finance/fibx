@@ -5,6 +5,7 @@ import {
 	isAddressEqual,
 	keccak256,
 	type Address,
+	type FeeValuesEIP1559,
 	type Hash,
 	type Hex,
 	type PublicClient,
@@ -58,25 +59,24 @@ export interface Signer {
 
 export async function createSigner(session: Session, chain: ChainConfig): Promise<Signer> {
 	const publicClient = getPublicClient(chain);
-	const base = (address: Address) => ({
-		address,
-		chain,
-		publicClient,
-		estimateGas: (tx: TxRequest) => estimateGas(publicClient, chain, address, tx),
-	});
 
 	if (session.type === "walletconnect") {
 		const address = session.walletAddress as Address;
 		const submit = await walletConnectSender(session, address, chain);
+		// Without a fee: the wallet sets it, and may have somebody else pay.
+		const estimate = (tx: TxRequest) => estimateGas(publicClient, chain, address, tx);
 		return {
-			...base(address),
+			address,
+			chain,
+			publicClient,
+			estimateGas: estimate,
 			feeLimit: () => Promise.resolve(undefined),
 			send: (tx, options) =>
 				inTurn(accountKey(chain, address), async () => {
 					assertWanted(options?.signal);
 					// Before the phone lights up: nobody should approve a
 					// transaction that is known to fail.
-					await estimateGas(publicClient, chain, address, tx);
+					await estimate(tx);
 					assertWanted(options?.signal);
 					return submit(tx);
 				}),
@@ -84,14 +84,19 @@ export async function createSigner(session: Session, chain: ChainConfig): Promis
 	}
 
 	const account = localAccount(session);
+	const { address } = account;
 	return {
-		...base(account.address),
+		address,
+		chain,
+		publicClient,
+		estimateGas: async (tx) =>
+			estimateGas(publicClient, chain, address, tx, await estimateFees(publicClient, chain)),
 		feeLimit: async (gas) => {
 			const { maxFeePerGas } = await estimateFees(publicClient, chain);
 			return withHeadroom(gas, chain) * maxFeePerGas;
 		},
 		send: (tx, options) =>
-			inTurn(accountKey(chain, account.address), () =>
+			inTurn(accountKey(chain, address), () =>
 				aloneOn(chain, () => signAndBroadcast(publicClient, chain, account, tx, options))
 			),
 	};
@@ -144,14 +149,20 @@ function localAccount(session: Session): LocalAccount {
 	return { address, sign: (tx) => signWithPrivy(tx, { token: userJwt, walletId, address }) };
 }
 
+/**
+ * With the fees the transaction will be signed at, where FibX sets them. There are
+ * pools that turn down a high tip: asked without one they say yes, and the
+ * transaction then reverts on the chain, at its full price.
+ */
 async function estimateGas(
 	client: PublicClient,
 	chain: ChainConfig,
 	account: Address,
-	tx: TxRequest
+	tx: TxRequest,
+	fees?: FeeValuesEIP1559
 ): Promise<bigint> {
 	try {
-		return await client.estimateGas({ account, ...tx });
+		return await client.estimateGas({ account, ...tx, ...fees });
 	} catch (error) {
 		throw simulationError(error, chain);
 	}
@@ -179,9 +190,9 @@ async function signAndBroadcast(
 	{ signal, what }: SendOptions = {}
 ): Promise<Hash> {
 	assertWanted(signal);
-	const estimated = await estimateGas(client, chain, account.address, { to, data, value });
-	const [fees, nonce] = await Promise.all([
-		estimateFees(client, chain),
+	const fees = await estimateFees(client, chain);
+	const [estimated, nonce] = await Promise.all([
+		estimateGas(client, chain, account.address, { to, data, value }, fees),
 		nextNonce(client, chain, account.address),
 	]);
 	const tx = {
