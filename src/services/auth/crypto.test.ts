@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { paths } from "../../lib/config.js";
 import { ErrorCode } from "../../lib/errors.js";
-import { resetMachine, WALLET_KEY } from "../../testing/wallet.js";
+import { HASHED_KEY, PASSPHRASE, resetMachine, WALLET_KEY } from "../../testing/wallet.js";
 import { decryptPrivateKey, encryptPrivateKey } from "./crypto.js";
 
 // linkSync passes through unless a test sets a failure code, to stand in for a
@@ -34,7 +34,6 @@ vi.mock("node:fs", async (importOriginal) => {
 const KEY_FILE = join(paths.config, "encryption-key");
 const KEY_A = "a".repeat(64);
 const KEY_B = "b".repeat(64);
-const PASSPHRASE = "correct horse battery staple";
 const HEX_SECRET = `${"c0ffee".repeat(10)}0123`;
 
 /**
@@ -47,7 +46,7 @@ const STORED = {
 	stretched:
 		"scrypt1:12fd5bb422dbc9dce3ebd8fc20e97f48:01bd75e18a5508a3625c5e7909f7bbea1fb67993eded37abf2e53564a9494e0f049c1fa39bab4f81492cd176a43538dd6abf8b78a80e7c97d125f3dfd200264dbd4d2af9d519b2a83cf5bcca0c71887c1f54943ca8979af2fb1c46ff928f",
 	/** Under PASSPHRASE, hashed once, through 0.10. */
-	hashed: "9240859db0ac6fd379b2bfe553b61ad76a3be504bcc9492f6187b80e041176eafa0af53460dcca599e74d2cc0339110fc54dd0a9d5dd32ec0aec00e861cf9918ad39925960ad7855511e65a8b13e765ca4b78905b4713eeca1a3c40069a8",
+	hashed: HASHED_KEY,
 	/** Under HEX_SECRET, which is the key itself. */
 	hex: "04a8de22aa18d2041b19b8b0f04044d1260b21cb275376e81f15b0831d77d2dd13e04801c833a078d3bf1dfe771852c2fafb660b60c47dd490d7ad782cef3c72c8e136d366740a1bece5f6f4c7f1ff56c9264221192a200f09aef289461c",
 };
@@ -240,6 +239,13 @@ describe("a decryption failure", SLOW, () => {
 			})
 		);
 		expect(existsSync(KEY_FILE)).toBe(false);
+	});
+
+	// There may never have been one, and it opens nothing that was stored this way.
+	it("does not send anybody looking for a key file when it was a passphrase", () => {
+		expect(() => decryptPrivateKey(STORED.stretched)).toThrow(
+			expect.objectContaining({ message: expect.not.stringContaining("key file") })
+		);
 	});
 
 	// The key file is still there and still right; only the secret is in the way.

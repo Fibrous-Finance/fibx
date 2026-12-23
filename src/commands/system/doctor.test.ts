@@ -1,14 +1,22 @@
-import { chmodSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { paths } from "../../lib/config.js";
+import { withFileLock } from "../../lib/files.js";
 import { SUPPORTED_CHAINS } from "../../services/chain/constants.js";
 import { configService } from "../../services/config/config.js";
 import { savePolicy } from "../../services/policy/store.js";
 import { fibx, fibxJson } from "../../testing/cli.js";
 import { FakeNetwork } from "../../testing/network.js";
-import { importTestKey, resetMachine, WALLET, WALLET_KEY } from "../../testing/wallet.js";
+import {
+	HASHED_KEY,
+	importTestKey,
+	PASSPHRASE,
+	resetMachine,
+	WALLET,
+	WALLET_KEY,
+} from "../../testing/wallet.js";
 
 const FIBROUS = ["api.fibrous.finance", "graph.fibrous.finance"];
 const ENDPOINTS = Object.values(SUPPORTED_CHAINS).flatMap(({ rpcUrls }) =>
@@ -166,6 +174,22 @@ describe("fibx doctor", () => {
 		}
 	);
 
+	// Saved anew, it is lost to an older version that somebody goes back to, or
+	// that an MCP client still runs. A look at the machine is no reason for that.
+	it("changes nothing about a key that an older version saved", async () => {
+		vi.stubEnv("FIBX_SESSION_SECRET", PASSPHRASE);
+		importTestKey({ privateKey: undefined, encryptedPrivateKey: HASHED_KEY });
+		const file = join(paths.config, "session.json");
+		const before = readFileSync(file, "utf-8");
+
+		const { byName } = await examine();
+
+		expect(byName.session).toEqual({ status: "ok", detail: "private-key" });
+		// It would follow in the background, under this lock.
+		await withFileLock(file, () => {});
+		expect(readFileSync(file, "utf-8")).toBe(before);
+	});
+
 	/**
 	 * A wallet ends its sessions after a week, or when its owner says so. The next
 	 * trade then failed, and this said that all was well.
@@ -270,6 +294,19 @@ describe("fibx doctor", () => {
 			detail: expect.stringMatching(/^old\.example is \d+ seconds behind$/),
 		});
 		expect(exitCode).toBe(1);
+	});
+
+	it.each([
+		["http://rpc.example/", "warn", /^rpc\.example is asked over plain http.*In use: rpc/],
+		["http://localhost:8545/", "ok", /^localhost:8545 \d+ ms$/],
+	])("has its say about %s, which an older version saved", async (url, status, said) => {
+		configService.setRpcUrl("base", url);
+		network.hosts.set(new URL(url).host, "base");
+
+		const { byName, exitCode } = await examine();
+
+		expect(byName["rpc base"]).toEqual({ status, detail: expect.stringMatching(said) });
+		expect(exitCode).toBe(0);
 	});
 
 	// The report was out, and the shell did not come back for a minute: viem

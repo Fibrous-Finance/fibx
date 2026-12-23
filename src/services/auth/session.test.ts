@@ -13,7 +13,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { paths } from "../../lib/config.js";
 import { ErrorCode } from "../../lib/errors.js";
 import { withFileLock } from "../../lib/files.js";
-import { FRIEND, importTestKey, resetMachine, WALLET, WALLET_KEY } from "../../testing/wallet.js";
+import {
+	FRIEND,
+	HASHED_KEY,
+	importTestKey,
+	PASSPHRASE,
+	resetMachine,
+	WALLET,
+	WALLET_KEY,
+} from "../../testing/wallet.js";
 import {
 	clearSession,
 	getPrivateKey,
@@ -213,21 +221,16 @@ describe("an imported key", () => {
 
 	// Stretching a passphrase is slow on purpose, and slower on a busy machine.
 	describe("under a passphrase that was only hashed", { timeout: 30_000 }, () => {
-		const PASSPHRASE = "correct horse battery staple";
-		/** As every version through 0.10 stored it. */
-		const HASHED =
-			"9240859db0ac6fd379b2bfe553b61ad76a3be504bcc9492f6187b80e041176eafa0af53460dcca599e74d2cc0339110fc54dd0a9d5dd32ec0aec00e861cf9918ad39925960ad7855511e65a8b13e765ca4b78905b4713eeca1a3c40069a8";
-
 		beforeEach(() => {
 			vi.stubEnv("FIBX_SESSION_SECRET", PASSPHRASE);
-			importTestKey({ privateKey: undefined, encryptedPrivateKey: HASHED });
+			importTestKey({ privateKey: undefined, encryptedPrivateKey: HASHED_KEY });
 		});
 
 		it("is encrypted anew the first time it is used", async () => {
 			expect(getPrivateKey(requireSession())).toBe(WALLET_KEY);
 			await written();
 
-			expect(readRaw()).not.toContain(HASHED);
+			expect(readRaw()).not.toContain(HASHED_KEY);
 			expect(getPrivateKey(requireSession())).toBe(WALLET_KEY);
 		});
 
@@ -237,7 +240,7 @@ describe("an imported key", () => {
 			expect(getPrivateKey(requireSession())).toBe(WALLET_KEY);
 			await written();
 
-			expect(readRaw()).toContain(HASHED);
+			expect(readRaw()).toContain(HASHED_KEY);
 		});
 
 		/**
