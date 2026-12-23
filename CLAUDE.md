@@ -190,7 +190,9 @@ Four repositories under `Fibrous-Finance`:
 1. **fibx** — this one. CLI + stdio MCP server.
 2. **fibx-server** — Hono, Privy proxy. Email OTP to an app-managed wallet with
    a server-side Privy signing policy, then an HS256 JWT. No database; Privy
-   `custom_metadata` is the only datastore. On AWS App Runner.
+   `custom_metadata` is the only datastore. On AWS App Runner, which rolls a
+   failed deployment back without a word: what is live is what `GET /` says, not
+   `main`. Wallets made before 0.4.0 went live have no Privy policy.
 3. **fibx-telegram-bot** — Telegraf, bring-your-own-key, one isolated MCP
    process per user.
 4. **fibx-skills** — prompt-based `SKILL.md` files.

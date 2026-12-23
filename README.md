@@ -49,7 +49,7 @@ Keeping your own wallet _and_ having FibX act unattended needs ERC-7715, which w
 
 **Your own wallet.** `auth connect` shows a QR code; scan it with MetaMask, Rabby, Rainbow or another WalletConnect wallet. The chain you trade on has to be in that wallet when you pair. With `--json` the output is one JSON document per line: `{"uri":"wc:…"}` first, the result once the wallet answers. FibX ships a shared WalletConnect project id; if its quota runs out, create your own at [dashboard.reown.com](https://dashboard.reown.com) and set `FIBX_WC_PROJECT_ID`.
 
-**Privy.** `auth login you@example.com` sends a code, `auth verify you@example.com <code>` finishes. FibX talks to a hosted [fibx-server](https://github.com/Fibrous-Finance/fibx-server); set `FIBX_API_URL` to use your own. Nothing else in FibX uses it.
+**Privy.** `auth login you@example.com` sends a code, `auth verify you@example.com <code>` finishes. FibX talks to a hosted [fibx-server](https://github.com/Fibrous-Finance/fibx-server); set `FIBX_API_URL` to use your own. Nothing else in FibX uses it. A wallet the hosted server made before its version 0.4.0 has no server-side policy: only yours limits it.
 
 **A private key.** `auth import` asks for it, or reads it with `--stdin`; it is never an argument. It is encrypted with AES-256-GCM under a key file next to it, or under `FIBX_SESSION_SECRET` if you set one. Whoever can read your files can use the wallet, so set a policy and keep only what you would put in a pocket.
 
