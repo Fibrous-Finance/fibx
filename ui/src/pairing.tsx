@@ -1,11 +1,22 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { App } from "@modelcontextprotocol/ext-apps";
+import { ErrorDetails } from "./error-details.js";
 import { explainError, type Explained } from "./errors.js";
-import { callJson } from "./rpc.js";
-import { nextPoll, type ConnectStatus } from "./status.js";
-import type { Pairing as PairingInfo } from "./types.js";
+import { Refused } from "./refused.js";
+import { callAsPerson, callJson, pictureIn, readResult, type ToolResult } from "./rpc.js";
+import type { ConnectStatus } from "./status.js";
+import type { AuthStatus, Pairing as PairingInfo } from "./types.js";
 
-type ConnectPhase =
+/** As long as a wallet can still answer a pairing. */
+const PAIRING_WAIT_MS = 5 * 60_000;
+
+/**
+ * Looks in a row that fail before the wait is given up. One says nothing about the
+ * pairing, which the phone can still approve.
+ */
+const MAX_MISSES = 5;
+
+type Phase =
 	| { kind: "idle" }
 	| { kind: "opening" }
 	| { kind: "waiting"; pairing: PairingInfo }
@@ -49,117 +60,146 @@ export async function copyText(text: string): Promise<"clipboard" | "execCommand
 
 export function Pairing({
 	app,
-	onConnected,
-	onCancel,
+	shown,
+	refresh,
+	onLeave,
+	onOutdated,
+	announce,
 }: {
 	app: App;
-	onConnected: () => Promise<void>;
-	onCancel: () => void;
+	/** The session this card shows, which a new one replaces. */
+	shown: Pick<AuthStatus, "walletAddress" | "sessionType">;
+	/** Reads the session again. The shell closes this view once there is a wallet. */
+	refresh: () => Promise<unknown>;
+	onLeave: () => void;
+	/** The session is another one than `shown`, and the server would not replace it unseen. */
+	onOutdated: (explained: Explained) => void;
+	announce: (text: string) => void;
 }) {
-	const [phase, setPhase] = useState<ConnectPhase>({ kind: "idle" });
+	const [phase, setPhase] = useState<Phase>({ kind: "idle" });
 	const [copyState, setCopyState] = useState<"ready" | "copied" | "unavailable">("ready");
 	const [walletLinkState, setWalletLinkState] = useState<"ready" | "refused">("ready");
-	// The poll loop below can outlive this component — the panel switches to
-	// Connected, or the host tears the iframe down — and without this flag it
-	// keeps calling get_connect_status and setting state on an unmounted
-	// component for up to MAX_POLL_ATTEMPTS. Checked after every await, before
-	// the next tool call or state set.
+	// The poll below can outlive this view: the shell closes it, or the host tears
+	// the frame down. Checked after every await.
 	const alive = useRef(true);
 	useEffect(() => {
 		alive.current = true;
+		// A wallet approved after an earlier wait was given up is already here, and
+		// a new pairing would end that session.
+		void refresh();
 		return () => {
 			alive.current = false;
 		};
 	}, []);
 
+	// Each stage replaces the controls of the one before, the focused one too.
+	const card = useRef<HTMLDivElement>(null);
+	const stage = phase.kind === "waiting" || phase.kind === "expired" ? "code" : "start";
+	useLayoutEffect(() => {
+		const control = stage === "start" ? "connect" : "open-wallet";
+		card.current?.querySelector<HTMLElement>(`[data-action="${control}"]`)?.focus();
+	}, [stage]);
+
 	async function connect() {
 		setPhase({ kind: "opening" });
 		let pairing: PairingInfo;
 		try {
-			pairing = await callJson<PairingInfo>(app, "connect_wallet", {});
+			pairing = await callAsPerson(app, "connect_wallet", shown, readPairing);
 		} catch (e) {
 			if (!alive.current) return;
-			setPhase({ kind: "failed", explained: explainError(e, {}) });
+			const explained = explainError(e);
+			if (explained.action === "refresh") onOutdated(explained);
+			else setPhase({ kind: "failed", explained });
 			return;
 		}
 		if (!alive.current) return;
 		setPhase({ kind: "waiting", pairing });
+		setCopyState("ready");
+		setWalletLinkState("ready");
+		announce("Scan the QR code with your wallet, or open or copy the link.");
 
-		// connect_wallet returns as soon as the pairing exists; approval happens
-		// on someone's phone, so the answer arrives by polling, not by that call.
-		let attempt = 0;
-		for (;;) {
+		// The pairing exists as soon as that call returns. Approval happens on
+		// someone's phone, so the answer comes by asking for it.
+		const until = Date.now() + PAIRING_WAIT_MS;
+		let misses = 0;
+		while (Date.now() < until) {
 			await new Promise((resolve) => setTimeout(resolve, 1000));
 			if (!alive.current) return;
 			let result: ConnectStatus;
 			try {
-				result = await callJson<ConnectStatus>(app, "get_connect_status", {
-					pairingId: pairing.pairingId,
-				});
+				const { pairingId } = pairing;
+				result = await callJson<ConnectStatus>(app, "get_connect_status", { pairingId });
 			} catch (e) {
 				if (!alive.current) return;
-				setPhase({ kind: "failed", explained: explainError(e, {}) });
+				misses += 1;
+				if (misses < MAX_MISSES) continue;
+				setPhase({ kind: "failed", explained: explainError(e) });
 				return;
 			}
 			if (!alive.current) return;
-			const decision = nextPoll(result, attempt);
-			if (decision.action === "expired") {
-				setPhase({ kind: "expired", pairing });
+			misses = 0;
+			if (result.status === "pending") continue;
+			if (result.status !== "connected") {
+				setPhase({ kind: "failed", explained: notPaired(result) });
 				return;
 			}
-			if (decision.action === "stop") {
-				if (result.status === "connected") {
-					await onConnected();
-					if (!alive.current) return;
-					setPhase({ kind: "idle" });
-				} else {
-					setPhase({
-						kind: "failed",
-						explained: explainError(
-							new Error(result.error ?? `pairing ${result.status}`),
-							{}
-						),
-					});
-				}
-				return;
-			}
-			attempt = decision.attempt;
+			announce("Wallet connected.");
+			await refresh();
+			// Still open: the session could not be read. The form says so.
+			if (alive.current) onLeave();
+			return;
+		}
+		setPhase({ kind: "expired", pairing });
+		announce("The pairing expired.");
+	}
+
+	async function openWallet(uri: string) {
+		try {
+			const { isError } = await app.openLink({ url: uri });
+			if (isError && alive.current) setWalletLinkState("refused");
+		} catch {
+			if (alive.current) setWalletLinkState("refused");
 		}
 	}
 
+	async function copy(uri: string) {
+		const how = await copyText(uri);
+		if (!alive.current) return;
+		if (how === "unavailable") return setCopyState("unavailable");
+		setCopyState("copied");
+		announce("Copied.");
+		setTimeout(() => alive.current && setCopyState("ready"), 1500);
+	}
+
 	const backButton = (
-		<button class="ghost wide" data-action="back" onClick={onCancel}>
+		<button
+			class="ghost wide"
+			data-action="back"
+			onClick={() => {
+				// An approval can still come in after the wait is given up.
+				void refresh();
+				onLeave();
+			}}
+		>
 			Back
 		</button>
 	);
 
 	if (phase.kind === "idle" || phase.kind === "opening" || phase.kind === "failed") {
+		const opening = phase.kind === "opening";
 		return (
-			<div class="card">
-				<p class="muted">No wallet is connected. Pair your own wallet to sign from it.</p>
-				{phase.kind === "failed" && (
-					<div class="error-chip">
-						<span
-							class={`pill ${phase.explained.severity === "warning" ? "warn" : "err"}`}
-						>
-							{phase.explained.title}
-						</span>
-						{phase.explained.detail && <p class="muted">{phase.explained.detail}</p>}
-						{phase.explained.raw && (
-							<details>
-								<summary>details</summary>
-								<pre class="mono">{phase.explained.raw}</pre>
-							</details>
-						)}
-					</div>
-				)}
+			<div class="card" ref={card}>
+				<p class="muted">Pair your own wallet to sign from it.</p>
+				{phase.kind === "failed" && <ErrorDetails explained={phase.explained} />}
 				<button
 					class="primary"
 					data-action="connect"
-					onClick={connect}
-					disabled={phase.kind === "opening"}
+					aria-disabled={opening}
+					onClick={() => {
+						if (!opening) void connect();
+					}}
 				>
-					{phase.kind === "opening" ? "Opening a pairing…" : "Connect a wallet"}
+					{opening ? "Opening a pairing…" : "Connect a wallet"}
 				</button>
 				{backButton}
 			</div>
@@ -168,7 +208,7 @@ export function Pairing({
 
 	const { pairing } = phase;
 	return (
-		<div class="card">
+		<div class="card" ref={card}>
 			<div class="row">
 				<span class={`pill ${phase.kind === "expired" ? "warn" : ""}`}>
 					{phase.kind === "expired" ? "expired" : "waiting for the wallet"}
@@ -177,10 +217,13 @@ export function Pairing({
 			{/* The same box the amounts sit in, so the pairing view reads as
 			    part of the card rather than as a different screen. */}
 			<div class="box">
-				<img class="qr" src={pairing.qrDataUri} alt="WalletConnect pairing QR" />
+				{pairing.qrDataUri && (
+					<img class="qr" src={pairing.qrDataUri} alt="QR code that pairs your wallet" />
+				)}
 				<textarea
 					class="uri"
 					readOnly
+					aria-label="Pairing link"
 					value={pairing.uri}
 					onFocus={(e) => e.currentTarget.select()}
 				/>
@@ -190,24 +233,14 @@ export function Pairing({
 					<button
 						class="ghost wide"
 						data-action="open-wallet"
-						onClick={async () => {
-							try {
-								const r = await app.openLink({ url: pairing.uri });
-								// A refusal can be a result or a rejected bridge call. In
-								// either case retire the button — the QR and copyable URI
-								// remain usable.
-								if (r.isError && alive.current) setWalletLinkState("refused");
-							} catch {
-								if (alive.current) setWalletLinkState("refused");
-							}
-						}}
+						onClick={() => void openWallet(pairing.uri)}
 					>
 						Open in your wallet
 					</button>
 				) : (
-					<span class="muted">
+					<Refused>
 						This host can't open wallet links — scan the QR or copy the link.
-					</span>
+					</Refused>
 				)}
 			</div>
 			<div class="row">
@@ -215,25 +248,17 @@ export function Pairing({
 					<button
 						class="ghost wide"
 						data-action="copy"
-						onClick={async () => {
-							const how = await copyText(pairing.uri);
-							if (!alive.current) return;
-							if (how === "unavailable") setCopyState("unavailable");
-							else {
-								setCopyState("copied");
-								setTimeout(() => alive.current && setCopyState("ready"), 1500);
-							}
-						}}
+						onClick={() => void copy(pairing.uri)}
 					>
 						{copyState === "copied" ? "Copied" : "Copy link"}
 					</button>
 				) : (
-					<span class="muted">
+					<Refused>
 						Clipboard unavailable here — select the link above and copy it.
-					</span>
+					</Refused>
 				)}
 				{phase.kind === "expired" && (
-					<button class="primary" onClick={connect}>
+					<button class="primary" data-action="pair-again" onClick={() => void connect()}>
 						Try again
 					</button>
 				)}
@@ -241,4 +266,18 @@ export function Pairing({
 			</div>
 		</div>
 	);
+}
+
+/** The app's own tool has the QR code in its JSON, the model's has it beside that. */
+function readPairing(result: ToolResult): PairingInfo {
+	return { qrDataUri: pictureIn(result), ...readResult<PairingInfo>(result) };
+}
+
+/** Why a pairing ended without a wallet. The reason is the wallet's or the relay's own text. */
+function notPaired({ status, error }: ConnectStatus): Explained {
+	return {
+		title: "The wallet did not connect",
+		detail: error ?? (status === "unknown" ? "This pairing is no longer open." : undefined),
+		severity: "warning",
+	};
 }

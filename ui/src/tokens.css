@@ -1,30 +1,43 @@
+/* Every text colour here is at least 4.5:1 on every surface it is drawn on, in
+   both themes; contrast.test.ts lists the pairs. The palette's own green,
+   amber and red are lighter than that on white, so they only tint: a pill's
+   ground is `--status-*` at 15% and its text is `--on-*`. */
 :root {
 	--bg-primary: 247 248 248;
 	--bg-secondary: 255 255 255;
 	--bg-tertiary: 237 238 241;
 	--text-primary: 39 45 62;
-	--text-secondary: 142 149 162;
-	--text-muted: 125 127 130;
-	--brand-primary: 17 178 186;
-	--brand-hover: 15 160 167;
+	--text-secondary: 102 107 117;
+	--text-muted: 105 107 110;
+	--brand-primary: 12 130 136;
+	--brand-hover: 10 116 122;
 	--brand-logo: 0 126 133;
 	--brand-words: 39 45 62;
 	--status-success: 59 193 113;
 	--status-warning: 255 184 0;
 	--status-error: 255 100 124;
+	--on-success: 37 121 71;
+	--on-warning: 139 100 0;
+	--on-error: 166 65 81;
 	--font-display: "Urbanist", ui-sans-serif, system-ui, sans-serif;
-	--font-rubik: "Rubik", ui-monospace, monospace;
+	--font-rubik: "Rubik", ui-sans-serif, system-ui, sans-serif;
 }
 
+/* `color-scheme` is for what the browser draws itself: the date picker, the open
+   list of a select, the scrollbars. */
 :root.dark {
+	color-scheme: dark;
 	--bg-primary: 27 31 44;
 	--bg-secondary: 39 45 62;
 	--bg-tertiary: 21 25 36;
 	--text-primary: 255 255 255;
 	--text-secondary: 182 186 195;
-	--text-muted: 125 127 130;
+	--text-muted: 148 150 152;
 	--brand-logo: 34 230 238;
 	--brand-words: 255 255 255;
+	--on-success: 63 194 116;
+	--on-warning: 255 184 0;
+	--on-error: 255 138 156;
 }
 
 * {
@@ -41,10 +54,26 @@ body {
 	line-height: 1.5;
 }
 
-h1 {
-	font-size: 1.15rem;
-	font-weight: 700;
-	margin: 0 0 12px;
+p {
+	margin: 0;
+}
+
+/* The browser's own ring is a different colour in each one, and the page's
+   accent is the one that shows on every surface here. */
+:focus-visible {
+	outline: 2px solid rgb(var(--brand-logo));
+	outline-offset: 2px;
+}
+
+/* Said by a screen reader, drawn for nobody. */
+.sr-only {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	margin: -1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
 }
 
 /* ---------------------------------------------------------------- shell */
@@ -98,14 +127,34 @@ h1 {
 	background: rgb(var(--brand-hover) / 0.15);
 }
 
-select.hpill {
-	font-family: var(--font-display);
+select {
 	appearance: none;
+	font-family: var(--font-display);
 	cursor: pointer;
-	text-transform: capitalize;
-	padding-right: 22px;
-	background-image: linear-gradient(transparent, transparent);
-	background-repeat: no-repeat;
+}
+
+/* The arrow a select loses with `appearance: none`, and the token buttons have. */
+.select {
+	position: relative;
+	display: inline-flex;
+	min-width: 0;
+}
+
+.select::after {
+	content: "▾";
+	/* The same, silent to a screen reader where the browser knows how. */
+	content: "▾" / "";
+	position: absolute;
+	right: 10px;
+	top: 50%;
+	transform: translateY(-50%);
+	pointer-events: none;
+	color: rgb(var(--text-secondary));
+	font-size: 13px;
+}
+
+.select > select {
+	padding-right: 26px;
 }
 
 .session-line {
@@ -121,16 +170,11 @@ select.hpill {
 /* The trade container: bg-secondary, rounded-xl, no stroke. */
 .card {
 	background: rgb(var(--bg-secondary));
-	border: 0;
 	border-radius: 12px;
 	padding: 16px;
 	display: flex;
 	flex-direction: column;
 	gap: 12px;
-}
-
-.card + .card {
-	margin-top: 0;
 }
 
 .row {
@@ -145,11 +189,26 @@ select.hpill {
 	font-size: 0.9rem;
 }
 
-.mono {
+/* Something to read before pressing on. */
+.notice {
+	border-radius: 8px;
+	padding: 10px 12px;
+	font-size: 0.9rem;
+	font-weight: 600;
+}
+
+/* Figures, in digits of one width. */
+.mono,
+.box-amount,
+.box-meta,
+.detail-line {
 	font-family: var(--font-rubik);
 	font-variant-numeric: tabular-nums;
+}
+
+.mono {
 	font-size: 0.9rem;
-	word-break: break-all;
+	overflow-wrap: anywhere;
 }
 
 button {
@@ -171,24 +230,18 @@ button.ghost {
 	color: rgb(var(--text-primary));
 }
 
-button.danger {
-	background: rgb(var(--status-error) / 0.15);
-	color: rgb(var(--status-error));
-}
-
 button.danger:hover {
-	background: rgb(var(--status-error) / 0.25);
+	background: rgb(var(--status-error) / 0.2);
 }
 
-button:disabled {
+/* `aria-disabled` is a button that waits: it keeps the focus it was pressed
+   with, which a disabled one would drop. */
+button:disabled,
+button[aria-disabled="true"],
+select:disabled {
 	opacity: 0.55;
 	cursor: default;
 	pointer-events: none;
-}
-
-.hpill:disabled {
-	opacity: 0.55;
-	cursor: default;
 }
 
 /* Sentence case, in the app's own typeface — an uppercase mono chip reads as
@@ -203,19 +256,34 @@ button:disabled {
 	white-space: nowrap;
 }
 
+/* How something stands, in a pill, a dot or a figure. */
+.ok {
+	color: rgb(var(--on-success));
+}
+
+.warn,
+.notice {
+	color: rgb(var(--on-warning));
+}
+
+.err,
+.error,
+button.danger {
+	color: rgb(var(--on-error));
+}
+
 .pill.ok {
 	background: rgb(var(--status-success) / 0.15);
-	color: rgb(var(--status-success));
 }
 
-.pill.warn {
+.pill.warn,
+.notice {
 	background: rgb(var(--status-warning) / 0.15);
-	color: rgb(var(--status-warning));
 }
 
-.pill.err {
+.pill.err,
+button.danger {
 	background: rgb(var(--status-error) / 0.15);
-	color: rgb(var(--status-error));
 }
 
 /* ------------------------------------------------------- the two boxes */
@@ -247,8 +315,6 @@ button:disabled {
 /* The amount is the largest thing on the card, and it sits where the eye
    lands first: left, not behind the token button. */
 .box-amount {
-	font-family: var(--font-rubik);
-	font-variant-numeric: tabular-nums;
 	font-size: 22px;
 	font-weight: 600;
 	line-height: 1.3;
@@ -260,16 +326,23 @@ button:disabled {
 	white-space: nowrap;
 }
 
+/* No ring: the field fills its box, and the caret already says where it is. */
 input.box-amount {
 	width: 100%;
 	background: transparent;
 	border: 0;
 	padding: 0;
 	outline: none;
+	caret-color: rgb(var(--brand-logo));
 }
 
 input.box-amount:disabled {
 	color: rgb(var(--text-secondary));
+}
+
+::placeholder {
+	color: rgb(var(--text-muted));
+	opacity: 1;
 }
 
 .box-meta {
@@ -277,47 +350,41 @@ input.box-amount:disabled {
 	align-items: center;
 	justify-content: space-between;
 	gap: 10px;
-	font-family: var(--font-rubik);
-	font-variant-numeric: tabular-nums;
 	font-size: 12px;
 	color: rgb(var(--text-muted));
 }
 
-/* The balance is a control: clicking it fills the amount. */
+/* What the wallet holds. Of the token being sold it is a control: pressing it
+   fills in the amount. */
 .bal {
 	background: transparent;
-	border: 0;
 	padding: 0;
 	font: inherit;
 	color: rgb(var(--text-muted));
 	white-space: nowrap;
 }
 
-.bal:hover {
+button.bal:hover {
 	background: transparent;
-	color: rgb(var(--brand-primary));
+	color: rgb(var(--text-primary));
 }
 
+/* Still a number to read when it is not a control. */
 .bal:disabled {
-	cursor: default;
+	opacity: 1;
 }
 
-.over,
 .bal.over,
-.bal.over:hover {
-	color: rgb(var(--status-error));
+button.bal.over:hover {
+	color: rgb(var(--on-error));
 }
 
-.impact.ok {
-	color: rgb(var(--status-success));
-}
-
-.impact.warn {
-	color: rgb(var(--status-warning));
+.impact {
+	white-space: nowrap;
 }
 
 .impact.err {
-	color: rgb(var(--status-error));
+	font-weight: 600;
 }
 
 /* A zero-height strip between the boxes, so the circle sits on the join
@@ -357,7 +424,6 @@ input.box-amount:disabled {
 .token-btn {
 	background: rgb(var(--bg-primary));
 	color: rgb(var(--text-primary));
-	border: 0;
 	border-radius: 6px;
 	padding: 6px 8px 6px 10px;
 	font-size: 17px;
@@ -389,13 +455,17 @@ input.box-amount:disabled {
 	color: rgb(var(--text-secondary));
 }
 
+/* Each part has its dot in front of it, 14px wide with the space around it. The
+   line starts that much further left and is clipped there, so the part that
+   begins a line, after a wrap too, shows no dot. The clip leaves room above and
+   below for the focus ring of the slippage field. */
 .detail-line {
 	display: flex;
 	align-items: center;
 	flex-wrap: wrap;
-	gap: 6px;
-	font-family: var(--font-rubik);
-	font-variant-numeric: tabular-nums;
+	row-gap: 6px;
+	margin-left: -14px;
+	clip-path: inset(-4px -4px -4px 14px);
 	font-size: 12px;
 	color: rgb(var(--text-muted));
 }
@@ -407,37 +477,40 @@ input.box-amount:disabled {
 	font-size: 12px;
 }
 
-/* The dot lives on the part it precedes, not as its own flex item, so a wrap
-   moves separator and text together instead of stranding a bare "·" at the
-   line break. The first part gets no dot. */
-.detail-line .detail-sep:not(:first-child)::before {
-	content: "·";
-	margin-right: 6px;
+.detail-line > * {
+	position: relative;
+	padding-left: 14px;
 }
 
-/* The route always starts a new line and carries no dot: a separator at the
-   head of a line is exactly the stranded "·" the rule above exists to avoid. */
+.detail-line .detail-sep::before {
+	content: "·";
+	position: absolute;
+	top: 50%;
+	left: 5px;
+	transform: translateY(-50%);
+}
+
+/* The longest part, on a line of its own. */
 .detail-line .detail-route {
 	flex-basis: 100%;
 }
 
 .primary {
 	width: 100%;
-	height: 56px;
-	border-radius: 8px;
+	min-height: 56px;
 	font-size: 17px;
 	font-weight: 500;
+	line-height: 1.3;
 	letter-spacing: 0.03rem;
-	background: rgb(var(--brand-primary));
-	color: #fff;
 }
 
-/* Muted, never grey: a disabled primary is still the card's answer, and a
-   grey slab reads as a broken control rather than as a sentence. */
-.primary:disabled {
-	background: rgb(var(--brand-primary));
-	color: #fff;
-	opacity: 0.55;
+/* Muted, never grey: a primary that cannot be pressed is still the card's
+   answer, so it stays as readable as any other sentence on it. */
+.primary:disabled,
+.primary[aria-disabled="true"] {
+	background: rgb(var(--brand-primary) / 0.2);
+	color: rgb(var(--text-primary));
+	opacity: 1;
 }
 
 .status-row {
@@ -451,19 +524,6 @@ input.box-amount:disabled {
 .dot {
 	font-size: 10px;
 	line-height: 1;
-	color: rgb(var(--text-secondary));
-}
-
-.dot.ok {
-	color: rgb(var(--status-success));
-}
-
-.dot.warn {
-	color: rgb(var(--status-warning));
-}
-
-.dot.err {
-	color: rgb(var(--status-error));
 }
 
 /* The state's own word, capitalised for reading only — the text itself stays
@@ -478,17 +538,16 @@ input.box-amount:disabled {
 
 .link-btn {
 	background: transparent;
-	border: 0;
 	padding: 0;
 	font: inherit;
 	font-size: 13px;
-	color: rgb(var(--brand-primary));
+	color: rgb(var(--brand-logo));
 	text-decoration: underline;
 }
 
 .link-btn:hover {
 	background: transparent;
-	color: rgb(var(--brand-hover));
+	color: rgb(var(--text-primary));
 }
 
 .wide {
@@ -500,14 +559,28 @@ input.box-amount:disabled {
 	flex-direction: column;
 	gap: 6px;
 	align-items: flex-start;
+	/* A transaction hash is one word, and wider than the card. */
+	overflow-wrap: anywhere;
 }
 
-/* Small enough to sit at the end of a line, and it carries its sentence in a
-   title rather than spending three lines of the card on it. */
-.info {
-	cursor: help;
-	color: rgb(var(--text-secondary));
-	font-size: 12px;
+/* An error can be a whole sentence, and its end is the part that helps. */
+.error-chip .pill {
+	white-space: normal;
+}
+
+details {
+	max-width: 100%;
+	color: rgb(var(--text-muted));
+	font-size: 0.9rem;
+}
+
+summary {
+	cursor: pointer;
+}
+
+pre {
+	margin: 4px 0 0;
+	white-space: pre-wrap;
 }
 
 /* ------------------------------------------------------------ elsewhere */
@@ -534,42 +607,69 @@ textarea.uri {
 	padding: 8px;
 }
 
-table {
-	width: 100%;
-	border-collapse: collapse;
-}
-
-td,
-th {
-	text-align: left;
-	padding: 7px 4px;
-}
-
-td {
-	font-variant-numeric: tabular-nums;
-}
-
-th {
-	color: rgb(var(--text-muted));
-	font-weight: 500;
-	font-size: 0.8rem;
-}
-
 .error {
-	color: rgb(var(--status-error));
 	font-size: 0.9rem;
-	margin: 0;
 }
 
-input.mono {
+/* A rule is its name, what it is set to below, and the button that removes it. */
+.rules {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.rule {
+	display: grid;
+	grid-template-columns: 1fr auto;
+	align-items: center;
+	column-gap: 10px;
+}
+
+.rule > button {
+	grid-row: span 2;
+}
+
+.rule-name {
+	font-weight: 600;
+	overflow-wrap: anywhere;
+	word-break: normal;
+}
+
+.rule-values {
+	display: flex;
+	flex-direction: column;
+	color: rgb(var(--text-muted));
+}
+
+.rule-form {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.rule-form .select,
+.rule-form input {
+	flex: 1 1 8rem;
+}
+
+.rule-form select {
+	width: 100%;
+}
+
+input.mono,
+.field {
 	font: inherit;
 	font-family: var(--font-rubik);
+	font-size: 0.9rem;
 	background: rgb(var(--bg-tertiary));
 	color: rgb(var(--text-primary));
 	border: 0;
 	border-radius: 8px;
 	padding: 7px 9px;
-	min-width: 9rem;
+	min-width: 0;
 }
 
 /* The picker replaces the form in place, so it carries the card's own
@@ -580,22 +680,12 @@ input.mono {
 	gap: 8px;
 	max-height: 360px;
 	background: rgb(var(--bg-secondary));
-	border: 0;
 	border-radius: 12px;
 	padding: 16px;
 }
 
 .picker input[type="search"] {
 	flex: 1;
-	font: inherit;
-	font-family: var(--font-rubik);
-	font-size: 0.9rem;
-	background: rgb(var(--bg-tertiary));
-	color: rgb(var(--text-primary));
-	border: 0;
-	border-radius: 8px;
-	padding: 7px 9px;
-	min-width: 0;
 }
 
 .token-list {
@@ -617,6 +707,11 @@ input.mono {
 
 .token-row:hover {
 	background: rgb(var(--bg-tertiary));
+}
+
+/* Inside the row: the list scrolls, and would cut a ring around it. */
+.token-row:focus-visible {
+	outline-offset: -2px;
 }
 
 /* The row is one button that fills the card's padding, so the closed card
@@ -689,7 +784,9 @@ button.bare {
 	font-size: 14px;
 }
 
-button.bare:hover {
-	background: transparent;
-	color: rgb(var(--brand-primary));
+@media (prefers-reduced-motion: reduce) {
+	.chev,
+	.chev svg {
+		transition: none;
+	}
 }

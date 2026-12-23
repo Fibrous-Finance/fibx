@@ -1,76 +1,135 @@
-import { canSwap, isLocked, type State } from "./machine.js";
+import { currentImpact, unacceptedImpact, type State } from "./machine.js";
+import { formatPercent } from "./quote.js";
 
-/**
- * What the one primary button is for, right now. The card used to carry a
- * Simulate button, a Swap button and a red block in the middle explaining why
- * neither could be pressed; all three are this.
- */
+/** What the one primary button is for, right now. */
 export type Intent =
 	| "connect"
-	| "enter-amount"
-	| "insufficient"
-	| "quoting"
-	| "simulate"
+	| "check"
 	| "simulating"
-	| "swap"
 	| "waiting"
 	| "swap-again"
-	| "unresolved"
-	| "retry";
+	| "enter-amount"
+	| "fix-amount"
+	| "fix-slippage"
+	| "retry"
+	| "insufficient"
+	| "quoting"
+	| "refresh"
+	| "accept-impact"
+	| "simulate"
+	| "swap";
 
-export type PrimaryAction = { intent: Intent; label: string; enabled: boolean };
+export type PrimaryAction = {
+	intent: Intent;
+	label: string;
+	enabled: boolean;
+	/** Not enabled because a call is out. The button keeps the focus it was pressed with. */
+	busy: boolean;
+};
 
 export type PrimaryInput = {
 	state: State;
 	connected: boolean;
-	/** The raw field, not the machine's terms: it is what the user typed. */
-	amount: string;
-	fromSymbol: string;
-	/** The amount exceeds the balance the wallet actually holds. */
+	/** The wallet asks its owner, so there is somewhere to look while it waits. */
+	asksInWallet: boolean;
+	/** Nothing typed yet. */
+	blank: boolean;
+	/** What is wrong with the text in each field, if anything. */
+	amountProblem: string | null;
+	slippageProblem: string | null;
+	/** The amount exceeds the balance the wallet holds. */
 	short: boolean;
-	/** A quote is debouncing or in flight. */
 	quoting: boolean;
+	/** The quote is old and nothing is refreshing it. */
+	stale: boolean;
+	/** A look at an unresolved swap is out. */
+	checking: boolean;
 };
 
+const press = (intent: Intent, label: string): PrimaryAction => ({
+	intent,
+	label,
+	enabled: true,
+	busy: false,
+});
+const wait = (intent: Intent, label: string): PrimaryAction => ({
+	intent,
+	label,
+	enabled: false,
+	busy: true,
+});
+const blocked = (intent: Intent, label: string): PrimaryAction => ({
+	intent,
+	label,
+	enabled: false,
+	busy: false,
+});
+
 /**
- * Pure, and the only source of the button's label and of its `disabled`. The
- * order below is the whole safety argument, so it is written as one sequence
- * of returns rather than as flags that could be combined in the wrong order:
+ * Pure, and the only source of the button's label and of whether it can be
+ * pressed. The order is the safety argument, so it is one sequence of returns:
  *
- * - No wallet outranks everything — nothing else on the card can be acted on.
- * - `unknown` outranks every recoverable reading. A hash that never resolved
- *   is terminal, and a shortfall clearing or a fresh quote arriving must not
- *   re-arm a transaction that may already be in flight.
- * - The in-flight kinds report themselves before any judgement about the
- *   amount, so a call in progress is never described as a shortfall.
- * - The shortfall outranks a ready quote: the eth_estimateGas dump that
- *   started this came from letting a short amount reach swap_tokens.
- *
- * `enabled` is derived here and nowhere else, and the three intents that can
- * send a transaction additionally answer to the machine's own locks.
+ * - No wallet outranks everything: nothing else on the card can be acted on. So
+ *   does one that ended its session, which shows only once it is asked to sign.
+ * - `unknown` outranks every recoverable reading, and its only offer is to look
+ *   again. It must never lead back to a swap by itself.
+ * - What is in flight is reported as that, before any judgement of the fields.
+ * - Text that cannot be sent outranks a quote for the text before it.
+ * - A shortfall outranks a ready quote.
+ * - A price that is old, or whose impact nobody has accepted, comes before the
+ *   two actions that rely on it.
  */
 export function primaryAction(input: PrimaryInput): PrimaryAction {
-	const { state, connected, amount, fromSymbol, short, quoting } = input;
-	const locked = isLocked(state);
-	const go = (intent: Intent, label: string, enabled = false): PrimaryAction => ({
-		intent,
-		label,
-		enabled,
-	});
+	const { state } = input;
+	const isSevered = state.kind === "failed" && state.explained.action === "connect";
+	if (!input.connected || isSevered) return press("connect", "Connect wallet");
 
-	if (!connected) return go("connect", "Connect wallet", true);
-	if (state.kind === "unknown") return go("unresolved", "Unresolved — check the explorer");
-	if (state.kind === "simulating") return go("simulating", "Simulating…");
-	if (state.kind === "swapping" || state.kind === "broadcast") return go("waiting", "Waiting…");
-	if (state.kind === "failed") return go("retry", "Try again", !locked);
-	if (state.kind === "confirmed" || state.kind === "reverted")
-		return go("swap-again", "Swap again", true);
+	switch (state.kind) {
+		case "unknown":
+			return input.checking ? wait("check", "Checking…") : press("check", "Check again");
+		case "simulating":
+			return wait("simulating", "Simulating…");
+		case "swapping":
+			return wait("waiting", input.asksInWallet ? "Approve it in your wallet…" : "Swapping…");
+		case "broadcast":
+			return wait("waiting", "Confirming…");
+		case "confirmed":
+		case "reverted":
+			return press("swap-again", "Swap again");
+		case "editing":
+		case "quoted":
+		case "simulated":
+		case "failed":
+	}
 
-	// An empty field and a typed "0" are the same request: name an amount.
-	if (amount.trim() === "" || Number(amount) === 0) return go("enter-amount", "Enter an amount");
-	if (short) return go("insufficient", `Insufficient ${fromSymbol} balance`);
-	if (quoting) return go("quoting", "Fetching quote…");
-	if (state.kind === "simulated") return go("swap", "Swap", canSwap(state) && !locked);
-	if (state.kind === "quoted") return go("simulate", "Simulate", !locked);
-	return go("enter-amount", "Enter an amount");
+	if (input.blank) return blocked("enter-amount", "Enter an amount");
+	if (input.amountProblem) return blocked("fix-amount", "Check the amount");
+	if (input.slippageProblem) return blocked("fix-slippage", "Check the slippage");
+	if (state.kind === "failed") {
+		const needsPrice = state.explained.action === "requote";
+		return press("retry", needsPrice ? "Get a new quote" : "Try again");
+	}
+	if (input.short) return blocked("insufficient", `Insufficient ${state.terms.from} balance`);
+	if (input.quoting || state.kind === "editing") return wait("quoting", "Fetching quote…");
+	if (input.stale) return press("refresh", "Refresh the quote");
+
+	const unaccepted = unacceptedImpact(state);
+	if (unaccepted !== null) {
+		return press(
+			"accept-impact",
+			unaccepted === "unknown"
+				? "Accept an unknown price impact"
+				: `Accept ${formatPercent(unaccepted)} price impact`
+		);
+	}
+	if (state.kind === "quoted") return press("simulate", "Simulate");
+
+	const impact = currentImpact(state);
+	if (impact === null) return press("swap", "Swap");
+	return press(
+		"swap",
+		impact === "unknown"
+			? "Swap anyway — price impact unknown"
+			: `Swap anyway — ${formatPercent(impact)} price impact`
+	);
 }

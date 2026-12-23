@@ -1,5 +1,5 @@
-import { MAX_POLL_ATTEMPTS } from "./status.js";
-import type { Terms } from "./types.js";
+import { sameAmount } from "./amount.js";
+import type { Operation, Terms } from "./types.js";
 
 export type Hop = { protocol: number; displayName?: string; pool: string };
 
@@ -10,11 +10,7 @@ export type Quote = {
 	outputAmount: string;
 	minReceived: string;
 	slippage: number;
-	// Null where the route carried no usable price for that token. A missing
-	// price used to arrive here as 0, which the form drew as "$0.00" beneath a
-	// real amount and — through price impact's zero branch — as a green
-	// "0.00%" pill, a fabricated safety signal on the one number that exists to
-	// make a user stop. Absent is now absent.
+	/** Null where the route carried no usable price. Never 0, which would read as worthless. */
 	usdIn: number | null;
 	usdOut: number | null;
 	priceImpact: number | null;
@@ -23,109 +19,9 @@ export type Quote = {
 	chain: string;
 };
 
-export type Severity = "ok" | "warn" | "bad";
-
 /**
- * Price impact is an estimate derived from spot prices, so the thresholds are
- * about attention rather than precision: past one percent it is worth reading,
- * past five it is worth stopping for.
- *
- * Returns null when there is no impact to describe — `get_quote` sends null
- * whenever either side's price was missing. A caller must render that as an
- * explicit unknown and NOT as a severity, because a colour on an absent
- * number is a claim the app cannot back.
- */
-export function formatImpact(
-	impact: number | null | undefined
-): { text: string; severity: Severity } | null {
-	if (typeof impact !== "number" || !Number.isFinite(impact)) return null;
-	const severity: Severity = impact >= 5 ? "bad" : impact >= 1 ? "warn" : "ok";
-	return { text: `${impact.toFixed(2)}%`, severity };
-}
-
-/**
- * A USD value the app can stand behind, or an explicit dash. Rendering an
- * absent price as "$0.00" puts a number under a real amount that nothing
- * supports; a dash says what is actually true.
- */
-export function formatUsd(value: number | null | undefined): string {
-	if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-	return `$${value.toLocaleString("en-US", {
-		minimumFractionDigits: 2,
-		maximumFractionDigits: 2,
-	})}`;
-}
-
-/**
- * An amount at reading length. A route answers with the token's full
- * precision — "0.000099679682043379" for a native balance — which pushes the
- * token button off the card when drawn whole, and `toPrecision` answers
- * "9.96797e-5", which stops being an amount at all. Six significant digits
- * past the leading zeros, no trailing zeros, never an exponent.
- *
- * Display only. Every amount that reaches a tool call is the string the user
- * typed or the one the route returned, never this.
- */
-export function formatAmountShort(s: string, significant = 6): string {
-	const n = Number(s);
-	// Number("") is 0, and drawing "0" where the server sent nothing would be
-	// an invented balance.
-	if (s.trim() === "" || !Number.isFinite(n)) return s;
-	if (n === 0) return "0";
-	const magnitude = Math.floor(Math.log10(Math.abs(n)));
-	const decimals = Math.min(Math.max(0, significant - 1 - magnitude), 100);
-	const fixed = n.toFixed(decimals);
-	// toFixed gives up on exponents past 1e21 — far above any token amount,
-	// but the raw string is still better than "1e+21" in an amount field.
-	if (fixed.includes("e")) return s;
-	return fixed.includes(".") ? fixed.replace(/0+$/, "").replace(/\.$/, "") : fixed;
-}
-
-/**
- * The highest slippage the swap form will send. Slippage is the floor on what the
- * user receives: `swap_tokens` derives the on-chain `min_received` from this
- * same number, and the local signing policy cannot catch a bad one — its
- * `maxValue` bounds native value only, so an ERC-20 swap reaches the router
- * with `value: 0n` and the cap never sees the amount. A fat-fingered "5"
- * becoming "50" would collapse the floor with nothing in the way.
- *
- * The tool schema carries its own, wider bound (src/mcp/tools/trade.ts). This
- * is not a substitute for that one: the model calls the schema directly,
- * never passing through the swap form.
- */
-export const MAX_SLIPPAGE_PERCENT = 5;
-
-export type SlippageCheck = { ok: true; slippage: number } | { ok: false; message: string };
-
-/**
- * Refuse rather than clamp. Silently rewriting the number the user typed
- * would leave them believing the swap runs on terms it does not.
- */
-export function checkSlippage(raw: string): SlippageCheck {
-	const slippage = Number(raw);
-	if (!Number.isFinite(slippage) || slippage <= 0) {
-		return { ok: false, message: "Slippage must be a positive number." };
-	}
-	if (slippage > MAX_SLIPPAGE_PERCENT) {
-		return {
-			ok: false,
-			message: `Slippage above ${MAX_SLIPPAGE_PERCENT}% is refused — it is the floor on what you receive, and the swap would send it on-chain. Enter ${MAX_SLIPPAGE_PERCENT} or less.`,
-		};
-	}
-	return { ok: true, slippage };
-}
-
-export function routeLabel(hop: Hop): string {
-	if (hop.displayName) return hop.displayName;
-	return `${hop.pool.slice(0, 6)}…${hop.pool.slice(-4)}`;
-}
-
-/**
- * The full `get_quote` result envelope (src/mcp/handlers/quote.ts). Every
- * branch — a routed swap and the wrap/unwrap 1:1 conversions — shares
- * `input`/`output`/`rate`/`chain`; only a routed swap additionally nests
- * `quote`, because a 1:1 conversion has no route, no hops and no price
- * impact to describe.
+ * What get_quote answers. A wrap or unwrap is one for one: it has no route and
+ * no price impact, and so no `quote` of its own.
  */
 export type QuoteResult =
 	| {
@@ -133,7 +29,7 @@ export type QuoteResult =
 			output: string;
 			rate: string;
 			chain: string;
-			operation: "wrap" | "unwrap";
+			operation: Exclude<Operation, "swap">;
 	  }
 	| {
 			input: string;
@@ -149,89 +45,209 @@ export function hasRoute(result: QuoteResult): result is Extract<QuoteResult, { 
 	return "quote" in result;
 }
 
+/** A price is good for this long. Past it, nothing is simulated or sent on it. */
+export const QUOTE_MAX_AGE_MS = 30_000;
+
+/** Also true for a time that could not be read: what cannot be dated is not current. */
+export function isOld(at: number): boolean {
+	return !(Date.now() - at < QUOTE_MAX_AGE_MS);
+}
+
+// ---------------------------------------------------------------- price impact
+
+/** Percent. From here on a swap needs a click that names what it loses. */
+const HIGH_IMPACT_PERCENT = 5;
+
 /**
- * Wrap and unwrap results carry the amount and symbol pre-joined into one
- * prose string ("1 ETH") — there is no nested `quote` object for a 1:1
- * conversion to read separated fields off of. The handler only ever builds
- * this as `${amount} ${symbol}` with no thousands separators, so splitting on
- * the first space is exact, not a heuristic.
+ * A price impact that can be acted on, or null when nobody knows it.
+ *
+ * It is derived from spot prices, and a quote worth well over what it costs is
+ * not a gift: one of the prices is wrong. Drawing that in green would claim the
+ * opposite of what is known.
  */
+export function readImpact(impact: number | null | undefined): number | null {
+	if (typeof impact !== "number" || !Number.isFinite(impact)) return null;
+	return impact < -HIGH_IMPACT_PERCENT ? null : impact;
+}
+
+export function impactOf(result: QuoteResult): number | null {
+	return hasRoute(result) ? readImpact(result.quote.priceImpact) : 0;
+}
+
+/** An impact worth stopping for: its size, or that it is not known. */
+export type HighImpact = number | "unknown";
+
+export function highImpact(impact: number | null): HighImpact | null {
+	if (impact === null) return "unknown";
+	return impact >= HIGH_IMPACT_PERCENT ? impact : null;
+}
+
+/** As swap_tokens takes it: rounded up, so that the number on screen passes. */
+export function impactLimit(impact: HighImpact): number {
+	return impact === "unknown" ? 100 : Math.min(100, Math.ceil(impact));
+}
+
+export function formatPercent(value: number): string {
+	return `${value.toFixed(2)}%`;
+}
+
+export function impactSeverity(impact: number): "ok" | "warn" | "err" {
+	if (impact >= HIGH_IMPACT_PERCENT) return "err";
+	return impact >= 1 ? "warn" : "ok";
+}
+
+// ------------------------------------------------------------------ formatting
+
+/** A dash where there is no price: "$0.00" under a real amount is a claim nothing supports. */
+export function formatUsd(value: number | null | undefined): string {
+	if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+	return `$${value.toLocaleString("en-US", {
+		minimumFractionDigits: 2,
+		maximumFractionDigits: 2,
+	})}`;
+}
+
+/**
+ * An amount at reading length: six significant digits, no trailing zeros, never
+ * an exponent. A balance arrives with eighteen decimals, which drawn whole
+ * pushes the token button off the card.
+ *
+ * Display only. What reaches a tool call is the string that was typed or the
+ * one the server returned.
+ */
+export function formatAmountShort(s: string, significant = 6): string {
+	const n = Number(s);
+	// Number("") is 0, and "0" where the server sent nothing is an invented balance.
+	if (s.trim() === "" || !Number.isFinite(n)) return s;
+	if (n === 0) return "0";
+	const magnitude = Math.floor(Math.log10(Math.abs(n)));
+	const decimals = Math.min(Math.max(0, significant - 1 - magnitude), 100);
+	const fixed = n.toFixed(decimals);
+	if (fixed.includes("e")) return s;
+	return fixed.includes(".") ? fixed.replace(/0+$/, "").replace(/\.$/, "") : fixed;
+}
+
+export function routeLabel(hop: Hop): string {
+	if (hop.displayName) return hop.displayName;
+	return `${hop.pool.slice(0, 6)}…${hop.pool.slice(-4)}`;
+}
+
+// -------------------------------------------------------------------- slippage
+
+/**
+ * The widest slippage the form sends. The tool itself allows more, for a caller
+ * that knows a pair is thin; a person typing into a box is one key away from 50.
+ */
+const MAX_SLIPPAGE_PERCENT = 5;
+/** The server's own lower bound. */
+const MIN_SLIPPAGE_PERCENT = 0.01;
+
+/** Why this text is not a slippage to swap with, or null. Refused, never clamped. */
+export function slippageProblem(raw: string): string | null {
+	if (raw.includes(",")) return "Write the slippage with a dot: 0.5, not 0,5.";
+	const slippage = Number(raw);
+	if (!Number.isFinite(slippage) || slippage < MIN_SLIPPAGE_PERCENT) {
+		return `Slippage is a number of percent, from ${MIN_SLIPPAGE_PERCENT} to ${MAX_SLIPPAGE_PERCENT}.`;
+	}
+	if (slippage > MAX_SLIPPAGE_PERCENT) {
+		return `Slippage above ${MAX_SLIPPAGE_PERCENT}% is refused here: it is how far below the quote a swap may pay out. Enter ${MAX_SLIPPAGE_PERCENT} or less.`;
+	}
+	return null;
+}
+
+// ------------------------------------------------------------- quote and terms
+
+/** "1 ETH" into its two halves. The server joins them with one space and no separators. */
 export function splitAmountSymbol(s: string): { amount: string; symbol: string } {
 	const i = s.indexOf(" ");
 	if (i < 0) return { amount: s, symbol: "" };
 	return { amount: s.slice(0, i), symbol: s.slice(i + 1) };
 }
 
+/** The trade a quote prices, whichever of its two shapes it came in. */
+function tradeOf(result: QuoteResult) {
+	if (hasRoute(result)) {
+		const { inputAmount, fromToken, toToken, chain, slippage } = result.quote;
+		return { amount: inputAmount, from: fromToken, to: toToken, chain, slippage };
+	}
+	const { amount, symbol: from } = splitAmountSymbol(result.input);
+	const { symbol: to } = splitAmountSymbol(result.output);
+	return { amount, from, to, chain: result.chain, slippage: undefined };
+}
+
+/** What a quote says will be paid and received, for a swap whose own answer never came. */
+export function amountsOf(result: QuoteResult) {
+	const { amount, from, to } = tradeOf(result);
+	return {
+		amountIn: amount,
+		amountOut: hasRoute(result) ? result.quote.outputAmount : amount,
+		tokenIn: from,
+		tokenOut: to,
+	};
+}
+
+export function operationOf(result: QuoteResult): Operation {
+	return hasRoute(result) ? "swap" : result.operation;
+}
+
 /**
- * The arguments `swap_tokens` needs, read from whichever shape `get_quote`
- * returned. A routed swap's nested `quote` object already separates
- * everything (that is exactly what Task 4 built it for); a wrap/unwrap result
- * has no such object, so its amount and symbols are split back out of the
- * prose strings instead. Slippage is meaningless for a 1:1 conversion, so it
- * is simply omitted there — the tool schema defaults it.
+ * The arguments that carry out a quote, and nothing better or worse than it:
+ * the server prices the swap again when it runs, and `min_received` is what
+ * keeps that second price from being lower than the one on screen. `wallet` is
+ * the one this card shows, and the server refuses to pay from any other.
+ *
+ * `max_price_impact` is only there once someone has accepted the impact by name.
  */
-export function buildSwapArgs(result: QuoteResult, simulate: boolean): Record<string, unknown> {
-	const base = hasRoute(result)
-		? {
-				amount: result.quote.inputAmount,
-				from_token: result.quote.fromToken,
-				to_token: result.quote.toToken,
-				chain: result.quote.chain,
-				slippage: result.quote.slippage,
-			}
-		: (() => {
-				const { amount, symbol: from_token } = splitAmountSymbol(result.input);
-				const { symbol: to_token } = splitAmountSymbol(result.output);
-				return { amount, from_token, to_token, chain: result.chain };
-			})();
-	return simulate ? { ...base, simulate: true } : base;
+export function buildSwapArgs(
+	result: QuoteResult,
+	{
+		wallet,
+		simulate,
+		acceptedImpact,
+	}: { wallet: string; simulate: boolean; acceptedImpact: HighImpact | null }
+): Record<string, unknown> {
+	const { amount, from, to, chain, slippage } = tradeOf(result);
+	return {
+		amount,
+		from_token: from,
+		to_token: to,
+		chain,
+		wallet,
+		...(slippage === undefined ? {} : { slippage }),
+		...(hasRoute(result) ? { min_received: result.quote.minReceived } : {}),
+		...(acceptedImpact === null ? {} : { max_price_impact: impactLimit(acceptedImpact) }),
+		...(simulate ? { simulate: true } : {}),
+	};
 }
 
-function normalizedDecimal(value: unknown): string | null {
-	if (typeof value !== "string") return null;
-	const clean = value.trim().replace(/[$,]/g, "");
-	if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(clean)) return null;
-	const [whole = "0", fraction = ""] = clean.split(".");
-	const normalizedWhole = whole.replace(/^0+(?=\d)/, "") || "0";
-	const normalizedFraction = fraction.replace(/0+$/, "");
-	return normalizedFraction ? `${normalizedWhole}.${normalizedFraction}` : normalizedWhole;
+const ADDRESS = /^0x[0-9a-f]{40}$/i;
+
+/**
+ * Terms can name a token in lower case or by address, when the server could not
+ * look it up at the time. A quote always answers with the listed symbol.
+ */
+function names(term: string, symbol: string): boolean {
+	return ADDRESS.test(term) || term.toLowerCase() === symbol.toLowerCase();
 }
 
 /**
- * A quote is authority for what swap_tokens will receive, so it must describe
- * the same terms the user still sees. Request sequencing rejects an older
- * promise; this also rejects a malformed, cached, or host-supplied response
- * whose amount, pair, chain, or slippage does not match the request.
+ * A quote decides what a swap receives, so it has to be for the terms on
+ * screen. Request order rules out an old answer; this rules out a wrong one.
  */
 export function quoteMatchesTerms(result: QuoteResult, terms: Terms, chain: string): boolean {
-	const args = buildSwapArgs(result, false);
-	const same = (a: unknown, b: string) =>
-		typeof a === "string" && a.toLowerCase() === b.toLowerCase();
-	if (!same(args.chain, chain) || !same(result.chain, chain)) return false;
-	if (!same(args.from_token, terms.from) || !same(args.to_token, terms.to)) return false;
-	if (normalizedDecimal(args.amount) !== normalizedDecimal(terms.amount)) return false;
-	return args.slippage === undefined || Number(args.slippage) === terms.slippage;
+	const trade = tradeOf(result);
+	return (
+		trade.chain === chain &&
+		result.chain === chain &&
+		names(terms.from, trade.from) &&
+		names(terms.to, trade.to) &&
+		sameAmount(trade.amount, terms.amount) &&
+		(trade.slippage === undefined || trade.slippage === terms.slippage)
+	);
 }
 
-export type TxPollDecision =
-	{ action: "poll"; attempt: number } | { action: "stop" } | { action: "expired" };
-
-/**
- * `get_tx_status` calls viem's `getTransactionReceipt`, which throws until the
- * transaction is mined (src/mcp/handlers/wallet.ts's `handleGetTxStatus`), and
- * `callJson` (./rpc.js) turns both an `isError` result and a `{ success:
- * false }` body into a thrown error either way. So the caller of this
- * function cannot tell "not mined yet" from "the RPC call failed" — both look
- * identical, a throw — and must treat every one of them as pending rather
- * than as a failure. It passes `undefined` for that case. Only a status that
- * actually resolved to "confirmed" or "reverted" is terminal.
- *
- * NOT `nextPoll` from ./status.ts — that is typed for the WalletConnect
- * pairing shape (`ConnectStatus`), not a transaction status. This reuses only
- * `MAX_POLL_ATTEMPTS`, so both poll loops give up on the same schedule.
- */
-export function nextTxPoll(status: string | undefined, attempt: number): TxPollDecision {
-	if (status === "confirmed" || status === "reverted") return { action: "stop" };
-	if (attempt >= MAX_POLL_ATTEMPTS) return { action: "expired" };
-	return { action: "poll", attempt: attempt + 1 };
+/** The terms with each token under its listed symbol, which is how balances are keyed. */
+export function withListedSymbols(terms: Terms, result: QuoteResult): Terms {
+	const { from, to } = tradeOf(result);
+	return { ...terms, from, to };
 }

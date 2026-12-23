@@ -1,9 +1,14 @@
 {
 	"chain": "base",
+	"native": { "$ref": "connected.json#/native" },
 	"auth": { "$ref": "connected.json#/auth" },
 	"balances": { "$ref": "connected.json#/balances" },
 	"policy": { "$ref": "connected.json#/policy" },
 	"terms": { "from": "XYZ", "to": "USDC", "amount": "1", "slippage": 0.5 },
 	"quote": null,
-	"quoteError": "Token not found: XYZ"
+	"quoteError": {
+		"code": "TOKEN_NOT_SUPPORTED",
+		"message": "Token \"XYZ\" not found on base. See `fibx tokens --chain base`.",
+		"details": { "token": "XYZ", "chain": "base" }
+	}
 }

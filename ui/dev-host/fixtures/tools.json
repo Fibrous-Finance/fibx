@@ -1,66 +1,82 @@
 {
-	"get_quote": { "$ref": "quoted.json#/quote" },
-	"list_tokens": { "$ref": "tokens.json" },
-	"swap_tokens": [
-		{
-			"success": true,
-			"mode": "SIMULATION (no TX sent)",
-			"amountIn": "0.001",
-			"amountOut": "2.45",
-			"tokenIn": "ETH",
-			"tokenOut": "USDC",
-			"chain": "base",
-			"requiresApproval": false,
-			"estimatedGas": "210000"
-		},
-		{
-			"txHash": "0xabc123",
-			"amountIn": "0.001",
-			"amountOut": "2.45",
-			"tokenIn": "ETH",
-			"tokenOut": "USDC",
-			"chain": "base",
-			"explorer": "https://basescan.org/tx/0xabc123"
-		}
-	],
-	"swap_tokens_insufficient_simulate": {
-		"success": false,
-		"error": "Transaction creation failed. URL: https://mainnet.base.org Request body: {...eth_estimateGas...}"
+	"list_tokens": {
+		"$ref": "tokens.json"
 	},
-	"get_tx_status": [
-		{ "success": false, "error": "Transaction receipt not found — it may still be pending" },
-		{ "success": false, "error": "Transaction receipt not found — it may still be pending" },
-		{
-			"hash": "0xabc123",
-			"status": "confirmed",
-			"blockNumber": "123",
-			"explorer": "https://basescan.org/tx/0xabc123"
+	"simulation": {
+		"success": true,
+		"mode": "SIMULATION (no TX sent)",
+		"operation": "swap",
+		"amountIn": "0.001",
+		"amountOut": "2.45",
+		"minReceived": "2.43775",
+		"tokenIn": "ETH",
+		"tokenOut": "USDC",
+		"router": "0x274602a953847d807231d2370072f5f4e4594b44",
+		"chain": "base",
+		"requiresApproval": false,
+		"priceImpact": 0.41,
+		"estimatedGas": "210000",
+		"estimatedFee": "0.000004 ETH"
+	},
+	"broadcast": {
+		"txHash": "0xabc1230000000000000000000000000000000000000000000000000000000123",
+		"operation": "swap",
+		"amountIn": "0.001",
+		"amountOut": "2.45",
+		"minReceived": "2.43775",
+		"tokenIn": "ETH",
+		"tokenOut": "USDC",
+		"router": "0x274602a953847d807231d2370072f5f4e4594b44",
+		"chain": "base",
+		"explorer": "https://basescan.org/tx/0xabc1230000000000000000000000000000000000000000000000000000000123"
+	},
+	"approval_only": {
+		"requiresApproval": true,
+		"simulated": "approval only",
+		"estimatedGas": null,
+		"estimatedFee": null
+	},
+	"after_approval": {
+		"success": false,
+		"error": "The price moved: this swap would pay out 2.31 USDC, less than the 2.43775 agreed to. The approval before it went through (0xdef4560000000000000000000000000000000000000000000000000000000456), so another try starts from there. To take it back: `fibx revoke ETH`.",
+		"code": "PRICE_MOVED",
+		"details": {
+			"approval": {
+				"txHash": "0xdef4560000000000000000000000000000000000000000000000000000000456",
+				"status": "confirmed"
+			}
 		}
-	],
-	"get_tx_status_reverted": [
-		{ "success": false, "error": "Transaction receipt not found — it may still be pending" },
-		{ "success": false, "error": "Transaction receipt not found — it may still be pending" },
-		{
-			"hash": "0xabc123",
-			"status": "reverted",
-			"blockNumber": "123",
-			"explorer": "https://basescan.org/tx/0xabc123"
+	},
+	"rejected": {
+		"success": false,
+		"error": "Wallet rejected the request.",
+		"code": "WALLET_REJECTED"
+	},
+	"insufficient": {
+		"success": false,
+		"error": "The native balance does not cover the amount plus the network fee.",
+		"code": "INSUFFICIENT_FUNDS"
+	},
+	"refused": {
+		"success": false,
+		"error": "Transaction exceeds the per-transaction cap on base: 0.001 ETH attempted, 0.0005 allowed. See all rules with `fibx policy show`.",
+		"code": "POLICY_BLOCKED",
+		"details": {
+			"rule": "maxValue"
 		}
-	],
-	"get_auth_status": { "$ref": "connected.json#/auth" },
-	"get_balance": { "wallet": "0x0363…", "chain": "base", "balances": { "ETH": "0.0002" } },
-	"get_policy": { "$ref": "connected.json#/policy" },
+	},
+	"receipt": {
+		"hash": "0xabc1230000000000000000000000000000000000000000000000000000000123",
+		"chain": "base",
+		"blockNumber": "123",
+		"from": "0x0363000000000000000000000000000000003d44",
+		"to": "0x274602a953847d807231d2370072f5f4e4594b44",
+		"gasUsed": "198000",
+		"explorer": "https://basescan.org/tx/0xabc1230000000000000000000000000000000000000000000000000000000123"
+	},
 	"connect_wallet": {
 		"uri": "wc:deadbeef@2?relay-protocol=irn&symKey=00",
 		"qrDataUri": "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'><rect width='120' height='120' fill='white'/><text x='10' y='60'>QR</text></svg>",
 		"pairingId": "p1"
-	},
-	"get_connect_status": [
-		{ "status": "pending" },
-		{ "status": "pending" },
-		{ "status": "connected", "address": "0x0363000000000000000000000000000000003d44" }
-	],
-	"logout": { "ok": true },
-	"set_policy_rule": { "ok": true },
-	"clear_policy_rule": { "ok": true }
+	}
 }

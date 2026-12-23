@@ -1,75 +1,90 @@
 import { describe, expect, it } from "vitest";
 import type { App } from "@modelcontextprotocol/ext-apps";
-import { callJson } from "./rpc.js";
+import { callAsPerson, callJson } from "./rpc.js";
+import { fail, fakeApp } from "./test-utils.js";
 
-function fakeApp(result: unknown): App {
-	return {
-		callServerTool: async () => result,
-	} as unknown as App;
-}
-
-function textResult(text: string, isError?: boolean) {
-	return { content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) };
-}
+/** An app whose every call gives this result, whatever its shape. */
+const answering = (text: string, isError?: boolean) =>
+	({
+		callServerTool: async () => ({ content: [{ type: "text", text }], isError }),
+	}) as unknown as App;
 
 describe("callJson", () => {
-	// This is the shape withErrorHandling (src/mcp/tools/error-handling.ts)
-	// actually returns for a thrown error: a normal result, no isError, with
-	// success:false in the JSON body. Before this fix callJson returned this
-	// body cast as a success, and callers rendered a broken success value.
-	it("rejects on a success:false body even without isError", async () => {
-		const app = fakeApp(
-			textResult(JSON.stringify({ success: false, error: "relay unreachable" }))
-		);
-		await expect(callJson(app, "connect_wallet")).rejects.toThrow("relay unreachable");
-	});
-
-	it("rejects with the message from a JSON error body when isError is set", async () => {
-		const app = fakeApp(textResult(JSON.stringify({ error: "bad input" }), true));
-		await expect(callJson(app, "connect_wallet")).rejects.toThrow("bad input");
-	});
-
-	it("rejects with the raw text when isError is set and the text is not JSON", async () => {
-		const app = fakeApp(textResult("nope, not json", true));
-		await expect(callJson(app, "connect_wallet")).rejects.toThrow("nope, not json");
-	});
-
-	it("resolves a normal body with no success field", async () => {
-		const app = fakeApp(textResult(JSON.stringify({ uri: "wc:abc" })));
-		await expect(callJson(app, "connect_wallet")).resolves.toEqual({ uri: "wc:abc" });
-	});
-
-	it("resolves a normal body with success:true", async () => {
-		const app = fakeApp(textResult(JSON.stringify({ success: true, address: "0x1" })));
-		await expect(callJson(app, "get_auth_status")).resolves.toEqual({
-			success: true,
-			address: "0x1",
+	it("returns the tool's JSON", async () => {
+		await expect(callJson(answering('{"uri":"wc:abc"}'), "t")).resolves.toEqual({
+			uri: "wc:abc",
 		});
 	});
 
-	it("preserves the failure code and raw message on a ToolError", async () => {
-		const app = {
-			callServerTool: async () => ({
-				content: [
-					{
-						type: "text",
-						text: JSON.stringify({
-							success: false,
-							error: "Blocked by policy",
-							code: "POLICY_BLOCKED",
-							rawMessage: "raw",
-							details: { rule: "base.maxValue" },
-						}),
-					},
-				],
-			}),
-		} as never;
-		await expect(callJson(app, "swap_tokens")).rejects.toMatchObject({
-			name: "ToolError",
-			message: "Blocked by policy",
+	it("throws a failure with everything the server said about it", async () => {
+		const body = {
+			success: false,
+			error: "Blocked by policy",
 			code: "POLICY_BLOCKED",
-			raw: "raw",
-			details: { rule: "base.maxValue" },
+			rawMessage: "raw",
+			details: { rule: "maxValue" },
+		};
+		// A host that dropped `isError` must not turn a refusal into a result.
+		for (const isError of [true, undefined]) {
+			await expect(
+				callJson(answering(JSON.stringify(body), isError), "t")
+			).rejects.toMatchObject({
+				name: "ToolError",
+				message: "Blocked by policy",
+				code: "POLICY_BLOCKED",
+				raw: "raw",
+				details: { rule: "maxValue" },
+			});
+		}
+	});
+
+	// The SDK's own refusals: no JSON, and no code, because no handler ran.
+	it("throws a failure that is only a sentence", async () => {
+		await expect(callJson(answering("nope, not json", true), "t")).rejects.toMatchObject({
+			name: "ToolError",
+			message: "nope, not json",
+			code: undefined,
 		});
+	});
+});
+
+describe("callAsPerson", () => {
+	const names = (app: ReturnType<typeof fakeApp>) => app.calls.map((c) => c.name);
+
+	it("calls the tool only the app can see", async () => {
+		const app = fakeApp({ app_logout: { ok: true }, logout: { ok: false } });
+		await expect(callAsPerson(app, "logout")).resolves.toEqual({ ok: true });
+		expect(names(app)).toEqual(["app_logout"]);
+	});
+
+	it.each([
+		["the server has no such tool", new Error("MCP error -32602: Tool app_logout not found")],
+		["it is switched off", new Error("MCP error -32602: Tool app_logout disabled")],
+		[
+			"the host turns the name down itself",
+			() => {
+				throw new Error("Unknown tool: app_logout");
+			},
+		],
+	])("falls back to the plain tool when %s", async (_why, answer) => {
+		const app = fakeApp({ app_logout: answer, logout: { ok: true } });
+		await expect(callAsPerson(app, "logout")).resolves.toEqual({ ok: true });
+		expect(names(app)).toEqual(["app_logout", "logout"]);
+	});
+
+	// These writes are not to be made twice.
+	it.each([
+		["refused by the server", fail("VALIDATION_ERROR", 'Token "X" not found on base.')],
+		["given bad arguments", new Error("MCP error -32602: Input validation error: rule")],
+		[
+			"not answered",
+			() => {
+				throw new Error("MCP error -32001: Request timed out");
+			},
+		],
+	])("does not try the other one when the call was %s", async (_why, answer) => {
+		const app = fakeApp({ app_set_policy_rule: answer, set_policy_rule: { ok: true } });
+		await expect(callAsPerson(app, "set_policy_rule")).rejects.toThrow();
+		expect(names(app)).toEqual(["app_set_policy_rule"]);
 	});
 });

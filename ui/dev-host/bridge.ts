@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { EXTENSION_ID, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -32,30 +33,47 @@ const PORT = 7331;
 const ALLOWED_ORIGINS = new Set(["http://localhost:5173", "http://127.0.0.1:5173"]);
 
 /**
- * Every tool name `ui/src` passes to `callJson`, and nothing else. Adding a
- * name here makes it callable over HTTP against the real wallet — do it only
- * when the app itself starts calling it.
+ * Every tool name `ui/src` calls, and nothing else. Adding a name here makes it
+ * callable over HTTP against the real wallet — do it only when the app itself
+ * starts calling it.
  */
 const RELAYABLE = new Set([
 	"get_quote",
 	"list_tokens",
 	"swap_tokens",
 	"get_tx_status",
+	"get_activity",
 	"get_auth_status",
 	"get_balance",
 	"get_policy",
-	"connect_wallet",
 	"get_connect_status",
+	// Each of these has a twin that only an app may call. The app tries that
+	// one first, and the plain one when the server has none.
+	"app_connect_wallet",
+	"connect_wallet",
+	"app_logout",
 	"logout",
+	"app_set_policy_rule",
 	"set_policy_rule",
+	"app_clear_policy_rule",
 	"clear_policy_rule",
 ]);
+
+/** The app waits this long for a swap to be approved on a phone, and so must this. */
+const CALL_TIMEOUT_MS = 10 * 60_000;
 
 const transport = new StdioClientTransport({
 	command: "node",
 	args: ["dist/index.js", "mcp-start"],
 });
-const client = new Client({ name: "fibx-dev-host-bridge", version: "0" });
+const client = new Client(
+	{ name: "fibx-dev-host-bridge", version: "0" },
+	{
+		// What makes this an MCP Apps host to the server, and brings out the
+		// `app_` tools.
+		capabilities: { extensions: { [EXTENSION_ID]: { mimeTypes: [RESOURCE_MIME_TYPE] } } },
+	}
+);
 await client.connect(transport);
 
 async function shutdown(signal: string) {
@@ -127,7 +145,9 @@ createServer(async (req, res) => {
 		return;
 	}
 	try {
-		const result = await client.callTool({ name, arguments: args ?? {} });
+		const result = await client.callTool({ name, arguments: args ?? {} }, undefined, {
+			timeout: CALL_TIMEOUT_MS,
+		});
 		res.setHeader("content-type", "application/json");
 		res.end(JSON.stringify(result));
 	} catch (e) {

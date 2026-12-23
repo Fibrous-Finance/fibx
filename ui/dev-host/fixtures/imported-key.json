@@ -1,0 +1,18 @@
+{
+	"chain": "base",
+	"native": { "$ref": "connected.json#/native" },
+	"auth": {
+		"authenticated": true,
+		"sessionExpired": false,
+		"walletAddress": "0x0363000000000000000000000000000000003d44",
+		"sessionType": "private-key",
+		"chain": "base",
+		"requiresApprovalPerTransaction": false,
+		"fibrousStatus": "ok"
+	},
+	"balances": { "$ref": "connected.json#/balances" },
+	"policy": { "$ref": "bare.json#/policy" },
+	"terms": { "$ref": "quoted.json#/terms" },
+	"quote": { "$ref": "quoted.json#/quote" },
+	"quoteError": null
+}
