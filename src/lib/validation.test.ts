@@ -164,8 +164,8 @@ describe("validateAddress", () => {
 		["shortened", "0x7099...79C8"],
 		["followed by a space", `${ADDRESS} `],
 		["nothing", ""],
-	])("refuses what is not an address: %s", (_what, address) => {
-		expect(() => validateAddress(address)).toThrow(/^Invalid EVM address$/);
+	])("refuses what is not an address, and quotes it: %s", (_what, address) => {
+		expect(() => validateAddress(address)).toThrow(`Invalid EVM address: "${address.trim()}"`);
 	});
 });
 

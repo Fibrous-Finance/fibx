@@ -1,6 +1,9 @@
 import { isAddress, type Address } from "viem";
 import { z } from "zod";
 import { ErrorCode, FibxError } from "./errors.js";
+import { plainText } from "./text.js";
+
+const NOT_AN_ADDRESS = "Invalid EVM address";
 
 /**
  * Mixed case is a checksum (EIP-55), so an address with one wrong character
@@ -9,7 +12,7 @@ import { ErrorCode, FibxError } from "./errors.js";
  */
 export const addressSchema = z
 	.string()
-	.regex(/^0x[a-fA-F0-9]{40}$/, "Invalid EVM address")
+	.regex(/^0x[a-fA-F0-9]{40}$/, NOT_AN_ADDRESS)
 	.refine(
 		(a) => isAddress(a) || a.slice(2) === a.slice(2).toUpperCase(),
 		"This address does not match its checksum, so a character in it is wrong. Copy it again."
@@ -86,9 +89,11 @@ export function parsePercent(raw: string, name: string): number {
 export function validateAddress(addr: string): Address {
 	const result = addressSchema.safeParse(addr);
 	if (!result.success) {
+		const message = result.error.issues[0]?.message ?? NOT_AN_ADDRESS;
 		throw new FibxError(
 			ErrorCode.INVALID_ADDRESS,
-			result.error.issues[0]?.message ?? "Invalid EVM address"
+			// With what it was, for whoever mixed up the order of the arguments.
+			message === NOT_AN_ADDRESS ? `${message}: "${plainText(addr, 60)}"` : message
 		);
 	}
 	return result.data as Address;

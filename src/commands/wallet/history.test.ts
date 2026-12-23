@@ -68,7 +68,7 @@ describe("fibx history", () => {
 		await fibx("send", "1", FRIEND);
 
 		const { stdout, exitCode } = await fibx("history");
-		expect(stdout).toContain("FibX has signed nothing on this machine yet.");
+		expect(stdout).toContain("Nothing on record.");
 		expect(exitCode).toBe(0);
 	});
 
