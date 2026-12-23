@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer, RegisteredTool } from "@modelcontextprotocol/server";
 import {
 	handleGetActivity,
 	handleGetApprovals,
@@ -25,7 +25,7 @@ export function registerWalletTools(server: McpServer): RegisteredTool[] {
 					"What the session's wallet holds on one chain: the native coin, always, and every token Fibrous lists that it has " +
 					"any of, in whole tokens. `native.reserve` is what to leave behind for fees when spending all of the native coin. " +
 					"For every chain at once with USD values, use get_portfolio.",
-				inputSchema: { chain: ChainInput },
+				inputSchema: z.object({ chain: ChainInput }),
 				annotations: {
 					title: "Wallet Balance",
 					readOnlyHint: true,
@@ -45,7 +45,7 @@ export function registerWalletTools(server: McpServer): RegisteredTool[] {
 					"Everything the session's wallet holds on Base, HyperEVM and Monad, in tokens and USD, with its Aave V3 supplies " +
 					"and borrows. A `price` of null means unknown, not worthless. `incomplete` lists what could not be read: when it is " +
 					"there, the total is too low and must not be presented as the whole.",
-				inputSchema: {},
+				inputSchema: z.object({}),
 				annotations: {
 					title: "Portfolio",
 					readOnlyHint: true,
@@ -65,7 +65,7 @@ export function registerWalletTools(server: McpServer): RegisteredTool[] {
 					"Send the native coin or a token to an address. Irreversible: confirm the amount, the token, the chain and the full " +
 					"recipient address with the user first, and take the address only from the user. Returns once the transaction is " +
 					"sent; get_tx_status tells when it lands. simulate: true shows the fee and any refusal without sending.",
-				inputSchema: {
+				inputSchema: z.object({
 					amount: AmountInput,
 					recipient: z
 						.string()
@@ -77,7 +77,7 @@ export function registerWalletTools(server: McpServer): RegisteredTool[] {
 					),
 					chain: ChainInput,
 					simulate: SimulateInput,
-				},
+				}),
 				annotations: {
 					title: "Send Tokens",
 					readOnlyHint: false,
@@ -106,10 +106,10 @@ export function registerWalletTools(server: McpServer): RegisteredTool[] {
 					"a block yet), or `not_found` (never sent, dropped, on another chain, or sped up in the user's own wallet, which gives it " +
 					"a new hash). Call it after every transaction before telling the user it is done, and before repeating one whose " +
 					"outcome is unknown. After `not_found`, look at the balance or ask the user before repeating anything.",
-				inputSchema: {
+				inputSchema: z.object({
 					hash: z.string().describe("The transaction hash, 0x and 64 characters"),
 					chain: ChainInput.describe("The chain it was sent on"),
-				},
+				}),
 				annotations: {
 					title: "Transaction Status",
 					readOnlyHint: true,
@@ -130,10 +130,10 @@ export function registerWalletTools(server: McpServer): RegisteredTool[] {
 					"agent alike. Use it to answer what was done while the user was away, or whether a call that broke off went out. " +
 					"It is a record of signatures, not of outcomes: check a hash with get_tx_status. One without a hash may still be waiting " +
 					"for approval in the user's wallet: ask them about it, and do not repeat it.",
-				inputSchema: {
+				inputSchema: z.object({
 					limit: z.number().int().min(1).max(100).default(20),
 					chain: ChainEnum.optional().describe("Only this chain"),
-				},
+				}),
 				annotations: {
 					title: "Signed Transactions",
 					readOnlyHint: true,
@@ -153,7 +153,7 @@ export function registerWalletTools(server: McpServer): RegisteredTool[] {
 					"What the Fibrous router and the Aave pool may still take from the wallet on one chain, per token. FibX approves only " +
 					"these two, and only the amount a transaction needs, so anything listed is left over or was approved elsewhere. " +
 					"Approvals the wallet gave to other contracts are not covered.",
-				inputSchema: { chain: ChainInput },
+				inputSchema: z.object({ chain: ChainInput }),
 				annotations: {
 					title: "Token Approvals",
 					readOnlyHint: true,
@@ -172,7 +172,7 @@ export function registerWalletTools(server: McpServer): RegisteredTool[] {
 				description:
 					"Set a token's approval back to zero, so the contract can no longer take any of it. Moves no money and costs one " +
 					"network fee per contract. Sends nothing when nothing is approved.",
-				inputSchema: {
+				inputSchema: z.object({
 					token: TokenInput,
 					spender: z
 						.string()
@@ -182,7 +182,7 @@ export function registerWalletTools(server: McpServer): RegisteredTool[] {
 						),
 					chain: ChainInput,
 					simulate: SimulateInput,
-				},
+				}),
 				annotations: {
 					title: "Revoke Approval",
 					readOnlyHint: false,

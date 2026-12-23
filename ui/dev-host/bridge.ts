@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { EXTENSION_ID, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { Client } from "@modelcontextprotocol/client";
 
 /**
  * The browser cannot spawn a stdio process, so this relay does: it runs the
@@ -145,9 +145,12 @@ createServer(async (req, res) => {
 		return;
 	}
 	try {
-		const result = await client.callTool({ name, arguments: args ?? {} }, undefined, {
-			timeout: CALL_TIMEOUT_MS,
-		});
+		const result = await client.callTool(
+			{ name, arguments: args ?? {} },
+			{
+				timeout: CALL_TIMEOUT_MS,
+			}
+		);
 		res.setHeader("content-type", "application/json");
 		res.end(JSON.stringify(result));
 	} catch (e) {

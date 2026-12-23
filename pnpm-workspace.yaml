@@ -7,6 +7,13 @@ allowBuilds:
 # minimumReleaseAgeExclude, with the advisory in a comment.
 minimumReleaseAge: 10080
 
+peerDependencyRules:
+    allowedVersions:
+        # Vitest names the Node it runs on, and the types are of the one FibX runs on.
+        "vitest>@types/node": "20"
+        # The override for ws below also rewrites this peer, which takes any version.
+        "isows>ws": "8"
+
 # Patched releases for exact pins upstream has not moved yet. Drop an entry once
 # `pnpm why` shows the package that pinned it has.
 overrides:

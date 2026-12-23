@@ -1,4 +1,4 @@
-import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer, RegisteredTool } from "@modelcontextprotocol/server";
 import { registerAppTools } from "./app.js";
 import { registerAuthTools } from "./auth.js";
 import { registerDefiTools } from "./defi.js";

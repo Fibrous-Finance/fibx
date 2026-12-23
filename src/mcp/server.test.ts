@@ -96,9 +96,9 @@ describe("the tools", () => {
 
 		expect(tools.length).toBeGreaterThan(10);
 		expect(tools.filter((tool) => tool.annotations?.readOnlyHint !== true)).toEqual([]);
-		await expect(
-			call("send_tokens", { amount: "1", recipient: FRIEND })
-		).resolves.toMatchObject({ isError: true });
+		await expect(call("send_tokens", { amount: "1", recipient: FRIEND })).rejects.toThrow(
+			"not found"
+		);
 		expect(swapsSent()).toBe(0);
 	});
 
@@ -148,9 +148,7 @@ describe("the app's own tools", () => {
 		const { call } = await connectHost();
 		savePolicy({ maxValue: { base: "0.1" } });
 
-		await expect(call("app_clear_policy_rule", { all: true })).resolves.toMatchObject({
-			isError: true,
-		});
+		await expect(call("app_clear_policy_rule", { all: true })).rejects.toThrow("disabled");
 		expect(loadPolicy()).toEqual({ maxValue: { base: "0.1" } });
 	});
 });

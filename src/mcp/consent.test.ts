@@ -1,12 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
-	ElicitRequestSchema,
+	Client,
+	InMemoryTransport,
 	type ClientCapabilities,
 	type ElicitResult,
-} from "@modelcontextprotocol/sdk/types.js";
+} from "@modelcontextprotocol/client";
+import { McpServer } from "@modelcontextprotocol/server";
 import { ErrorCode } from "../lib/errors.js";
 import { fromClient } from "./consent.js";
 
@@ -21,7 +20,7 @@ async function ask(
 ): Promise<void> {
 	const server = new McpServer({ name: "fibx", version: "0" });
 	const client = new Client({ name: "host", version: "0" }, { capabilities });
-	if (answer) client.setRequestHandler(ElicitRequestSchema, answer);
+	if (answer) client.setRequestHandler("elicitation/create", answer);
 	const [near, far] = InMemoryTransport.createLinkedPair();
 	await Promise.all([server.connect(far), client.connect(near)]);
 	return fromClient(server, signal)("Remove everything?", command);

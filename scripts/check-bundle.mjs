@@ -20,7 +20,7 @@ import { bundledPackages, licenseOf, readJson } from "./bundled-packages.mjs";
 const BUDGETS = {
 	"dist/index.js": 2_100_000,
 	// Bytes, not characters: the two differ by ~18 KB on this document.
-	"ui/dist/index.html": 340_000,
+	"ui/dist/index.html": 300_000,
 };
 
 /** Licences this project may redistribute, with a notice. Anything new is read first. */

@@ -4,7 +4,8 @@ import { Root } from "./root.js";
 import { isDark } from "./theme.js";
 import "./tokens.css";
 
-const app = new App({ name: "FibX", version: "1.0.0" });
+// The card has no tools of its own, for the host's model or for the browser's.
+const app = new App({ name: "FibX", version: "1.0.0" }, {}, { webMcpBridge: false });
 
 /**
  * `:root.dark` from the host context's theme, else from the OS. Run now, as a

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { App } from "@modelcontextprotocol/ext-apps";
 import { AppBridge } from "@modelcontextprotocol/ext-apps/app-bridge";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { InMemoryTransport } from "@modelcontextprotocol/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Root } from "./root.js";
 import { mount, simulation, snapshot } from "./test-utils.js";
@@ -84,8 +84,7 @@ describe("opening", () => {
 	// The SDK's own refusals are a sentence, and used to be parsed as JSON.
 	it("explains arguments that the server refused", async () => {
 		const m = await hosted();
-		const text =
-			"MCP error -32602: Input validation error: Invalid arguments for tool open_fibx";
+		const text = "Input validation error: Invalid arguments for tool open_fibx";
 		await m.bridge.sendToolResult({ ...answer(text), isError: true });
 		await settle();
 		expect(m.q("[role=alert] .pill").textContent).toBe("FibX did not accept this request");

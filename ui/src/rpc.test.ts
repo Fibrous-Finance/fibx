@@ -57,16 +57,16 @@ describe("callAsPerson", () => {
 		expect(names(app)).toEqual(["app_logout"]);
 	});
 
+	// A host on version 1 of the SDK puts a prefix before what the server said.
 	it.each([
-		["the server has no such tool", new Error("MCP error -32602: Tool app_logout not found")],
-		["it is switched off", new Error("MCP error -32602: Tool app_logout disabled")],
-		[
-			"the host turns the name down itself",
-			() => {
-				throw new Error("Unknown tool: app_logout");
-			},
-		],
-	])("falls back to the plain tool when %s", async (_why, answer) => {
+		["the server has no such tool", "Tool app_logout not found"],
+		["it is switched off", "Tool app_logout disabled"],
+		["an older host passes that on", "MCP error -32602: Tool app_logout disabled"],
+		["the host turns the name down itself", "Unknown tool: app_logout"],
+	])("falls back to the plain tool when %s", async (_why, message) => {
+		const answer = () => {
+			throw new Error(message);
+		};
 		const app = fakeApp({ app_logout: answer, logout: { ok: true } });
 		await expect(callAsPerson(app, "logout")).resolves.toEqual({ ok: true });
 		expect(names(app)).toEqual(["app_logout", "logout"]);
@@ -75,7 +75,7 @@ describe("callAsPerson", () => {
 	// These writes are not to be made twice.
 	it.each([
 		["refused by the server", fail("VALIDATION_ERROR", 'Token "X" not found on base.')],
-		["given bad arguments", new Error("MCP error -32602: Input validation error: rule")],
+		["given bad arguments", new Error("Input validation error: rule")],
 		[
 			"not answered",
 			() => {

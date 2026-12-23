@@ -1,5 +1,5 @@
 import { AppBridge, PostMessageTransport } from "@modelcontextprotocol/ext-apps/app-bridge";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/client";
 
 const iframe = document.getElementById("widget") as HTMLIFrameElement;
 const modelOut = document.getElementById("model")!;
@@ -310,7 +310,7 @@ async function boot() {
 					content: [
 						{
 							type: "text",
-							text: "MCP error -32602: Input validation error: Invalid arguments for tool open_fibx",
+							text: "Input validation error: Invalid arguments for tool open_fibx",
 						},
 					],
 					isError: true,

@@ -1,6 +1,6 @@
 import { getUiCapability } from "@modelcontextprotocol/ext-apps/server";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import { McpServer } from "@modelcontextprotocol/server";
 import { cleanUp } from "../lib/cleanup.js";
 import { registerAppActions } from "./tools/app.js";
 import { registerTools, type ToolCategory } from "./tools/index.js";
@@ -84,14 +84,14 @@ const GRACE_MS = 15_000;
 
 export async function startMcpServer(options: ServerOptions): Promise<void> {
 	const { server, categories } = createServer(options);
+	// The client has gone: its end of stdin closed, or a write to it failed. What is
+	// in flight is aborted as soon as this returns, so a swap stops before its next
+	// signature, and only then is the rest closed. A WalletConnect socket would keep
+	// the process alive forever.
+	server.server.onclose = () => {
+		queueMicrotask(() => void cleanUp());
+		setTimeout(() => process.exit(0), GRACE_MS).unref();
+	};
 	await server.connect(new StdioServerTransport());
 	announce(options, categories);
-
-	// The SDK does not watch for the end of stdin. Closing the server aborts what
-	// is in flight, so a swap whose client has gone stops before its next
-	// signature; and a WalletConnect socket would keep the process alive forever.
-	process.stdin.once("end", () => {
-		void server.close().then(cleanUp);
-		setTimeout(() => process.exit(0), GRACE_MS).unref();
-	});
 }

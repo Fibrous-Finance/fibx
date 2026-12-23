@@ -1,4 +1,4 @@
-import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer, RegisteredTool } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { renderQrDataUri } from "../../services/walletconnect/qr.js";
 import { slippageSchema } from "../../lib/validation.js";
@@ -31,7 +31,7 @@ export function registerAppTools(server: McpServer): RegisteredTool[] {
 					"Start here for anything about the wallet, a balance, a quote or a swap. One read-only call returns the session, the " +
 					"balances on a chain, the signing policy and, with from, to and amount, a quote. Where the host can draw it, the user " +
 					"also gets the FibX app and presses Swap themselves; the result is complete JSON either way. Executes nothing.",
-				inputSchema: {
+				inputSchema: z.object({
 					chain: ChainInput,
 					from: z
 						.string()
@@ -49,7 +49,7 @@ export function registerAppTools(server: McpServer): RegisteredTool[] {
 						.optional()
 						.describe("Amount to sell, in whole tokens"),
 					slippage: slippageSchema.optional().describe("Slippage percent for the quote"),
-				},
+				}),
 				annotations: {
 					title: "Open FibX",
 					readOnlyHint: true,
@@ -70,7 +70,7 @@ export function registerAppTools(server: McpServer): RegisteredTool[] {
 				description:
 					"The tokens FibX trades and sends on a chain: symbol, name, address, decimals and USD price where known. It is a short, " +
 					"curated list; a token that is not on it is not supported.",
-				inputSchema: { chain: ChainInput },
+				inputSchema: z.object({ chain: ChainInput }),
 				annotations: {
 					title: "Supported Tokens",
 					readOnlyHint: true,
@@ -87,10 +87,10 @@ export function registerAppTools(server: McpServer): RegisteredTool[] {
 /** Hidden from the model by the host, as the MCP Apps spec has it. */
 const APP_ONLY = { ui: { visibility: ["app"] } };
 
-const ShownWalletInput = {
+const ShownWalletInput = z.object({
 	walletAddress: z.string().max(100).nullish().describe("The address the card shows"),
 	sessionType: z.string().max(100).nullish().describe("The session type the card shows"),
-};
+});
 
 /**
  * What the app's buttons call: the same actions as the tools a model has, with

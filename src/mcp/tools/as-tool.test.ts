@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, ServerContext } from "@modelcontextprotocol/server";
 import { ErrorCode, FibxError } from "../../lib/errors.js";
 import { readJson } from "../../testing/mcp.js";
 import { asWriteTool } from "./as-tool.js";
@@ -22,13 +22,13 @@ function payment() {
 	const progress: (string | undefined)[] = [];
 	const asking = {
 		_meta: { progressToken: 1 },
-		sendNotification: async ({ params }: { params: { message?: string } }) =>
+		notify: async ({ params }: { params: { message?: string } }) =>
 			void progress.push(params.message),
 	};
 	const call = (
 		args: { to: string; simulate?: boolean },
 		signal = new AbortController().signal
-	) => tool(args, { ...asking, signal } as unknown as Parameters<typeof tool>[1]);
+	) => tool(args, { mcpReq: { ...asking, signal } } as unknown as ServerContext);
 	return { calls, call, progress };
 }
 
