@@ -25,10 +25,15 @@ signature were weaker than the signature itself:
 ## Decisions
 
 **One way to send.** `createSigner(session, chain)` is the only code that signs
-or broadcasts, for all three paths. It pins the chain id, estimates, applies the
-policy, records, signs, and only then broadcasts bytes whose hash it already
-knows. Every failure after that carries the hash: `TX_UNCONFIRMED` means "look
-first", never "try again".
+or broadcasts, for all three paths. It pins the chain id, tries the transaction at
+the fee it will sign, applies the policy, records, signs, and only then broadcasts
+bytes whose hash it already knows. Every failure after that carries the hash:
+`TX_UNCONFIRMED` means "look first", never "try again".
+
+The fee belongs in the trial because a pool can look at it. On Base there are ones
+that turn down a high priority fee: without a fee the call passes, and the signed
+transaction reverts. Over WalletConnect the fee is the wallet's to set, and somebody
+else may pay it, so the trial names none.
 
 **One transaction at a time per chain, across processes.** The CLI and an MCP
 server share a wallet and nothing in memory, so the turn is a lock file, and the
