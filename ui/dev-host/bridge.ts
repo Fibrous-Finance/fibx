@@ -151,13 +151,12 @@ createServer(async (req, res) => {
 		res.setHeader("content-type", "application/json");
 		res.end(JSON.stringify(result));
 	} catch (e) {
+		const error = e instanceof Error ? e.message : "the call failed";
 		res.statusCode = 500;
 		res.setHeader("content-type", "application/json");
 		res.end(
 			JSON.stringify({
-				content: [
-					{ type: "text", text: JSON.stringify({ success: false, error: String(e) }) },
-				],
+				content: [{ type: "text", text: JSON.stringify({ success: false, error }) }],
 			})
 		);
 	}

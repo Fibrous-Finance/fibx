@@ -4,7 +4,7 @@
 
 import { bundledPackages, licenseOf, readJson } from "./bundled-packages.mjs";
 
-const purl = (name, version) => `pkg:npm/${name.replace("@", "%40")}@${version}`;
+const purl = (name, version) => `pkg:npm/${name.replaceAll("@", "%40")}@${version}`;
 
 function licenses(license) {
 	if (!license) return undefined;
