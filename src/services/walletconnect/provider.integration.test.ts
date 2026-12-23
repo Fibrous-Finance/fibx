@@ -88,6 +88,20 @@ describe("a transaction signed in the user's own wallet", () => {
 		]);
 	});
 
+	// A node that is told a price wants to see the wallet cover it, and a wallet
+	// whose fees somebody else pays holds no native coin at all.
+	it("is tried without naming a fee, which is the wallet's to set", async () => {
+		const tried: unknown[] = [];
+		network.on("eth_estimateGas", ([tx], _chain, next) => {
+			tried.push(tx);
+			return next();
+		});
+
+		await send();
+
+		expect(tried).toEqual([{ from: WALLET, to: FRIEND, value: "0x5" }]);
+	});
+
 	// A session holds several chains, and the one the wallet has open need not be
 	// the one this is for.
 	it("names the chain it is for", async () => {

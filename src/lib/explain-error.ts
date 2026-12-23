@@ -75,6 +75,9 @@ const BY_NAME: readonly [name: string, known: Known][] = [
 /** Revert reasons people meet often enough to deserve better words than the contract's own. */
 const BY_REASON: readonly [reason: RegExp, known: Known][] = [
 	// The node's own, from before the contract ran: not about a token's allowance.
+	// Every chain here takes more than a million gas in one transaction, so what
+	// allows less than that is the balance.
+	[/gas required exceeds allowance \(\d{1,6}\)/i, TOO_LITTLE_NATIVE],
 	[
 		/gas required exceeds allowance/i,
 		{

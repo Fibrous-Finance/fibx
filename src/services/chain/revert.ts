@@ -15,6 +15,9 @@ const BY_ERROR_NAME: Record<string, Explanation> = {
 		message: "The price moved past the slippage limit. Get a new quote.",
 	},
 	EnforcedPause: failed("The Fibrous router is paused."),
+	SwapFailed: failed(
+		"A pool on the route turned the swap down. Get a new quote, or try another amount."
+	),
 	// Aave V3
 	LtvValidationFailed: failed("There is no collateral to borrow against."),
 	CollateralCannotCoverNewBorrow: failed("The collateral does not cover this borrow."),

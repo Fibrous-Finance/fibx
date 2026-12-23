@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { parseEther, type Address, type TransactionSerializedEIP1559 } from "viem";
+import { parseEther, type Address, type Hex, type TransactionSerializedEIP1559 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { paths } from "../../lib/config.js";
 import { ErrorCode } from "../../lib/errors.js";
@@ -82,6 +82,31 @@ describe("what gets signed", () => {
 			details: { rule: "maxFee" },
 		});
 		expect(network.sent).toEqual([]);
+	});
+
+	/**
+	 * There are pools that turn down a high tip. Tried without one, a swap passed
+	 * and then reverted on the chain, which costs the whole fee.
+	 */
+	it("was tried at the tip it would be signed with", async () => {
+		network.on("eth_estimateGas", ([tx], _chain, next) => {
+			const { maxPriorityFeePerGas = "0x0" } = tx as { maxPriorityFeePerGas?: Hex };
+			if (BigInt(maxPriorityFeePerGas) === network.gasPrice) {
+				throw new RpcFailure(3, "execution reverted: tip too high");
+			}
+			return next();
+		});
+		const tipTooHigh = {
+			code: ErrorCode.SIMULATION_FAILED,
+			message: expect.stringContaining("tip too high"),
+		};
+
+		await expect((await signer()).estimateGas({ to: FRIEND })).rejects.toMatchObject(
+			tipTooHigh
+		);
+		await expect(send()).rejects.toMatchObject(tipTooHigh);
+		expect(network.sent).toEqual([]);
+		expect(readActivity()).toEqual([]);
 	});
 
 	it("is nothing at all when the transaction would revert", async () => {
