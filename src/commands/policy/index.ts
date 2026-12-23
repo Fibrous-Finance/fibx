@@ -1,6 +1,10 @@
 import chalk from "chalk";
 import { clearRule, setRule } from "../../services/policy/edit.js";
-import { readPolicyReport, type PolicyReport } from "../../services/policy/report.js";
+import {
+	POLICY_REMOVED,
+	readPolicyReport,
+	type PolicyReport,
+} from "../../services/policy/report.js";
 import { clearPolicy } from "../../services/policy/store.js";
 import { applyRule, parseRule, type RuleLine, type TokenRef } from "../../services/policy/rules.js";
 import { ErrorCode, FibxError } from "../../lib/errors.js";
@@ -114,7 +118,7 @@ async function clearWholePolicy(opts: JsonOption & { yes?: boolean }): Promise<v
 	if (changed || !isSet) clearPolicy();
 
 	if (opts.json) outputResult({ ok: true, changed }, opts);
-	else if (changed) console.log(success("Signing policy removed — nothing limits signing now."));
+	else if (changed) console.log(success(POLICY_REMOVED));
 	else console.log(warn(isSet ? "Nothing was removed." : report.message));
 }
 

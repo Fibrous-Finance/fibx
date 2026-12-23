@@ -108,7 +108,7 @@ A few things are refused with or without a policy: a transaction FibX cannot rea
 | ------------ | -------------------------------------------------------------------------------------------------------------------- |
 | `0`          | done                                                                                                                 |
 | `1`          | failed. With `--json`, stdout has `{ "error": true, "code", "message", "details"? }`; `doctor --json` has its checks |
-| `2`          | the command line is wrong: an unknown command or option, a missing argument, a value that cannot be right            |
+| `2`          | the command line is wrong: an unknown command or option, a missing argument, a malformed value                       |
 | `3`          | **outcome unknown**: the transaction was sent and may still land. Look it up before sending it again                 |
 | `130`, `143` | interrupted                                                                                                          |
 

@@ -1,6 +1,6 @@
 import { CHAIN_NAMES, SUPPORTED_CHAINS } from "../../services/chain/constants.js";
 import { clearRule, setRule } from "../../services/policy/edit.js";
-import { readPolicyReport } from "../../services/policy/report.js";
+import { POLICY_REMOVED, readPolicyReport } from "../../services/policy/report.js";
 import { describeRules, isEmptyPolicy } from "../../services/policy/rules.js";
 import { clearPolicy, loadPolicy } from "../../services/policy/store.js";
 import type { Policy } from "../../services/policy/types.js";
@@ -86,14 +86,10 @@ export async function handleClearPolicyRule(
 	// Unreadable refuses everything, so removing it is the widest loosening of all.
 	if (policy === "unreadable" || !isEmptyPolicy(policy)) {
 		await consent(
-			"Remove your whole FibX signing policy? Nothing would limit what this wallet signs.",
+			"Remove your whole FibX signing policy? Nothing would limit how much this wallet sends, or to whom.",
 			"fibx policy clear"
 		);
 	}
 	clearPolicy();
-	return {
-		ok: true,
-		changed: true,
-		message: "Signing policy removed — nothing limits signing now.",
-	};
+	return { ok: true, changed: true, message: POLICY_REMOVED };
 }

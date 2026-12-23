@@ -3,6 +3,9 @@ import { describeRules, isEmptyPolicy, type RuleLine } from "./rules.js";
 import { loadPolicy, policyPath } from "./store.js";
 import type { Policy } from "./types.js";
 
+export const POLICY_REMOVED =
+	"Signing policy removed — nothing limits how much this wallet sends now, or to whom.";
+
 export type PolicyReport =
 	| { state: "active"; rules: Policy; lines: RuleLine[]; path: string }
 	| { state: "absent"; path: string; message: string }
@@ -31,7 +34,8 @@ export function readPolicyReport(): PolicyReport {
 		return {
 			state: "absent",
 			path,
-			message: "No signing policy is set — nothing limits what this wallet will sign.",
+			message:
+				"No signing policy is set — nothing limits how much this wallet sends, or to whom.",
 		};
 	}
 

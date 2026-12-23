@@ -77,7 +77,7 @@ export async function authImportCommand(opts: ImportOptions): Promise<void> {
 		console.error(
 			warn(
 				`${describeStorage()}\n` +
-					"  Nothing limits what it signs until you set a limit, e.g. `fibx policy set base.dailyValue 0.05`."
+					"  Nothing limits how much it sends, or to whom, until you set a limit, e.g. `fibx policy set base.dailyValue 0.05`."
 			)
 		);
 	} catch (error) {

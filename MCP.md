@@ -22,8 +22,8 @@ Most clients take this configuration:
 | Claude Desktop | `claude_desktop_config.json` (Settings → Developer). Quit the app fully after a change |
 | Claude Code    | `claude mcp add fibx -- npx -y fibx mcp-start`                                         |
 | Cursor         | `.cursor/mcp.json` in the project, or `~/.cursor/mcp.json`                             |
-| VS Code        | `.vscode/mcp.json`, with `servers` in place of `mcpServers`                            |
-| Antigravity    | `~/.gemini/antigravity/mcp_config.json`                                                |
+| VS Code        | `.mcp.json` in the project, or `~/.copilot/mcp-config.json`                            |
+| Antigravity    | `~/.gemini/config/mcp_config.json`                                                     |
 
 Quotes, token lists, transaction status and Aave markets work at once. For the rest, choose how FibX signs by running `npx fibx auth setup` in a terminal, or let the model start a WalletConnect pairing with `connect_wallet`. The CLI and the server share one session, one policy and one history.
 
@@ -242,6 +242,8 @@ A failed call is a tool result with `isError: true` and this body:
 | `TOKEN_NOT_SUPPORTED`, `TOKEN_AMBIGUOUS`, `ROUTE_NOT_FOUND`                  | Not on the list, several of that name, or no way to trade the pair                                |
 | `INVALID_AMOUNT`, `INVALID_ADDRESS`, `VALIDATION_ERROR`, `UNSUPPORTED_CHAIN` | The call itself is wrong                                                                          |
 | `RPC_ERROR`, `FIBROUS_ERROR`, `PRIVY_ERROR`                                  | A service did not answer, or refused. The transaction that failed was not sent                    |
+
+A call that never reaches the tool has no such body. Arguments that do not fit the schema come back as plain text, and a tool that does not exist, or is off for this client, is a protocol error (`-32602`).
 
 Tools that sign send progress notifications to a client that asks for them, at every step and every 10 seconds while someone is looking for their phone.
 
