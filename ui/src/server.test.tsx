@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import type { App } from "@modelcontextprotocol/ext-apps";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FibxApp } from "./app.js";
 import { mount } from "./test-utils.js";
@@ -111,6 +111,8 @@ function show(host: Host, snapshot: Snapshot) {
 		losesAnswerTo: "",
 		/** Holds back get_auth_status, which waits for Fibrous's health check. */
 		sessionIsRead: Promise.resolve(),
+		/** The tools that answered, in order. */
+		answered: [] as string[],
 	};
 	const app = {
 		async callServerTool(
@@ -119,6 +121,7 @@ function show(host: Host, snapshot: Snapshot) {
 		) {
 			if (name === "get_auth_status") await wire.sessionIsRead;
 			const result = await host.call(name, given, options);
+			wire.answered.push(name);
 			if (name === wire.losesAnswerTo && !given.simulate) {
 				throw new Error("MCP error -32001: Request timed out");
 			}
@@ -397,7 +400,9 @@ describe("a card that is opened again", () => {
 		const again = show(host, first.snapshot);
 		await again.offers("check");
 		await again.says("still be waiting for approval in your wallet");
+		const before = again.wire.answered.length;
 		await again.press("check");
+		await until(() => expect(again.wire.answered.length).toBeGreaterThan(before));
 
 		approve();
 		await until(async () => {

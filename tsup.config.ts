@@ -44,7 +44,7 @@ export default defineConfig({
 		};
 	},
 
-	// Some bundled deps (MCP SDK, inquirer) use CJS require() for Node
+	// Some bundled deps (ws, commander, qrcode) use CJS require() for Node
 	// builtins like 'events', 'http', etc. ESM output doesn't have a
 	// global `require`, so we inject one via createRequire.
 	banner: {

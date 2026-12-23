@@ -1,12 +1,12 @@
 import { z } from "zod";
-import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer, RegisteredTool } from "@modelcontextprotocol/server";
 import { RULE_HELP } from "../../services/policy/rules.js";
 import { fromClient } from "../consent.js";
 import { handleClearPolicyRule, handleGetPolicy, handleSetPolicyRule } from "../handlers/policy.js";
 import { asTool } from "./as-tool.js";
 
 /** Shared with the app's own versions of these tools. */
-export const SetRuleInput = {
+export const SetRuleInput = z.object({
 	rule: z.string().max(200).describe(`One of: ${RULE_HELP}`),
 	value: z
 		.string()
@@ -14,9 +14,9 @@ export const SetRuleInput = {
 		.describe(
 			"A decimal amount in whole tokens, a percentage for maxSlippage, a date (YYYY-MM-DD) for expiry, or a comma-separated list"
 		),
-};
+});
 
-export const ClearRuleInput = {
+export const ClearRuleInput = z.object({
 	// min(1): an empty form field sends "", which is not a rule.
 	rule: z.string().min(1).max(200).optional().describe("The rule to remove"),
 	// A literal rather than a boolean default: removing everything has to be
@@ -25,7 +25,7 @@ export const ClearRuleInput = {
 		.literal(true)
 		.optional()
 		.describe("true removes the whole policy. Pass this or `rule`, not both"),
-};
+});
 
 export function registerPolicyTools(server: McpServer): RegisteredTool[] {
 	return [
@@ -36,7 +36,7 @@ export function registerPolicyTools(server: McpServer): RegisteredTool[] {
 				description:
 					"The limits the user put on what FibX signs, from a file on their machine. `active` comes with the rules, `absent` " +
 					"means nothing is limited, and `unreadable` means the file is damaged and nothing will be signed.",
-				inputSchema: {},
+				inputSchema: z.object({}),
 				annotations: {
 					title: "Signing Policy",
 					readOnlyHint: true,
@@ -47,7 +47,6 @@ export function registerPolicyTools(server: McpServer): RegisteredTool[] {
 			},
 			asTool(handleGetPolicy)
 		),
-
 		server.registerTool(
 			"set_policy_rule",
 			{
@@ -73,7 +72,6 @@ export function registerPolicyTools(server: McpServer): RegisteredTool[] {
 				handleSetPolicyRule(args, fromClient(server, signal))
 			)
 		),
-
 		server.registerTool(
 			"clear_policy_rule",
 			{

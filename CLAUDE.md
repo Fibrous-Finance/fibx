@@ -155,8 +155,13 @@ the answer to a cancelled call for the next identical one.
 **A tool's `readOnlyHint` is load-bearing.** `--read-only` serves whatever has
 it, and hosts run those without asking.
 
-**MCP SDK v1 gets fixes until about 2027-01-27.** Moving to v2 and protocol
-revision 2026-07-28 is a migration of its own, and the next one due.
+**The server speaks the MCP protocol up to 2025-11-25, and not 2026-07-28.** The
+SDK (v2) could serve both, with `serveStdio`. The newer one has no `initialize`: a
+host says what it can do in each request, and a server asks the user by returning
+the question and being called again. The question before a policy is loosened
+(`src/mcp/consent.ts`) and the card's own tools (`registerAppActions`) are built on
+the older way, so a host that was offered the newer one would lose both. One that
+prefers it falls back by itself.
 
 ## How work is done here
 

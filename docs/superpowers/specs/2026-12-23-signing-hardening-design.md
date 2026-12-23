@@ -134,11 +134,12 @@ message, calldata included, and told the caller to retry.
 
 ## Not done, on purpose
 
-- **MCP SDK v2 / revision 2026-07-28.** A migration of every tool, with v1 fixes
-  promised until about 2027-01-27. Its own change, and the next one.
+- **MCP revision 2026-07-28.** The SDK is v2 since 0.11.1, but the server speaks
+  the 2025 protocol only. In the newer one a server asks the user by ending the call
+  with the question, and learns from each request what the host can do. The question
+  before a loosened policy, and the card's buttons for the policy and the wallet, are
+  built on the older way. A host that took the newer one would lose them.
 - **`outputSchema`.** The SDK turns a result that does not match into an error,
   which for a write would hide the hash of a transaction that went out.
 - **ENS and Basenames.** They add an endpoint that decides where money goes.
-- **WalletConnect SDK bump.** 2.24.0 is the version verified by hand against
-  real wallets.
 - **Aave eMode and collateral switches.**

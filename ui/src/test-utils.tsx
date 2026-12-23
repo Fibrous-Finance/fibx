@@ -107,7 +107,7 @@ export function fakeApp(answers: Record<string, Answer>) {
 			arguments?: Record<string, unknown>;
 		}) {
 			calls.push({ name, args });
-			if (!(name in answers)) return text(`MCP error -32602: Tool ${name} not found`, true);
+			if (!(name in answers)) throw new Error(`Tool ${name} not found`);
 			const answer = answers[name];
 			let body = await (typeof answer === "function" ? answer(args) : answer);
 			const ahead: string[] = [];

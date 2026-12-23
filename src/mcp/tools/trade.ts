@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer, RegisteredTool } from "@modelcontextprotocol/server";
 import { DEFAULT_MAX_PRICE_IMPACT } from "../../services/trade/pair.js";
 import { handleGetQuote } from "../handlers/quote.js";
 import { handleSwapTokens, type SwapArgs } from "../handlers/trade.js";
@@ -18,13 +18,13 @@ export function registerTradeTools(server: McpServer): RegisteredTool[] {
 					"least the swap would accept at this slippage: pass it to swap_tokens as min_received. `quote.priceImpact` is the " +
 					"percentage of value lost to thin liquidity, estimated from spot prices; null means a price is missing, so the cost " +
 					"is unknown. Where the host draws UI, open_fibx shows the same quote in an app the user can swap from.",
-				inputSchema: {
+				inputSchema: z.object({
 					amount: AmountInput,
 					from_token: TokenInput.describe("The token to sell, as symbol or address"),
 					to_token: TokenInput.describe("The token to buy, as symbol or address"),
 					chain: ChainInput,
 					slippage: SlippageInput,
-				},
+				}),
 				annotations: {
 					title: "Swap Quote",
 					readOnlyHint: true,
@@ -46,7 +46,7 @@ export function registerTradeTools(server: McpServer): RegisteredTool[] {
 					"transaction is sent, not when it lands: follow with get_tx_status. simulate: true checks the balance, the price and the " +
 					"signing policy, runs the swap and sends nothing; `simulated` says when the chain could not run the swap itself. " +
 					"PRICE_MOVED means the price fell below min_received: quote again.",
-				inputSchema: {
+				inputSchema: z.object({
 					amount: AmountInput,
 					from_token: TokenInput.describe("The token to sell, as symbol or address"),
 					to_token: TokenInput.describe("The token to buy, as symbol or address"),
@@ -71,7 +71,7 @@ export function registerTradeTools(server: McpServer): RegisteredTool[] {
 							"The address the user expects to pay. Fails if another wallet signs"
 						),
 					simulate: SimulateInput,
-				},
+				}),
 				annotations: {
 					title: "Swap Tokens",
 					readOnlyHint: false,

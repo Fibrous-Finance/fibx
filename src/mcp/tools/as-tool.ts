@@ -1,10 +1,4 @@
-import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
-import type {
-	CallToolResult,
-	ImageContent,
-	ServerNotification,
-	ServerRequest,
-} from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, ImageContent, ServerContext } from "@modelcontextprotocol/server";
 import { ErrorCode, FibxError, findFibxError } from "../../lib/errors.js";
 import { explainError, rawErrorText } from "../../lib/explain-error.js";
 
@@ -16,7 +10,6 @@ export interface ToolContext {
 	report: (message: string) => void;
 }
 
-type Extra = RequestHandlerExtra<ServerRequest, ServerNotification>;
 type Work<Args, Data extends object> = (args: Args, context: ToolContext) => Promise<Data>;
 
 /**
@@ -32,8 +25,8 @@ export function asTool<Args, Data extends object>(
 	work: Work<Args, Data>,
 	illustrate?: (data: Data) => Promise<string[]>
 ) {
-	return (args: Args, extra: Extra): Promise<CallToolResult> =>
-		withProgress(extra, async (context) => {
+	return (args: Args, { mcpReq }: ServerContext): Promise<CallToolResult> =>
+		withProgress(mcpReq, async (context) => {
 			const data = await work(args, context);
 			const { content } = reply(data);
 			const images = illustrate ? await illustrate(data) : [];
@@ -42,12 +35,12 @@ export function asTool<Args, Data extends object>(
 }
 
 async function withProgress(
-	extra: Extra,
+	request: ServerContext["mcpReq"],
 	answer: (context: ToolContext) => Promise<CallToolResult>
 ): Promise<CallToolResult> {
-	const progress = trackProgress(extra);
+	const progress = trackProgress(request);
 	try {
-		return await answer({ signal: extra.signal, report: progress.report });
+		return await answer({ signal: request.signal, report: progress.report });
 	} catch (error) {
 		return failure(error);
 	} finally {
@@ -133,8 +126,8 @@ export function asWriteTool<Args extends { simulate?: boolean }, Data extends ob
 		return result;
 	}
 
-	return (args: Args, extra: Extra): Promise<CallToolResult> =>
-		withProgress(extra, (context) => once(args, context));
+	return (args: Args, { mcpReq }: ServerContext): Promise<CallToolResult> =>
+		withProgress(mcpReq, (context) => once(args, context));
 }
 
 const UNDER_WAY = new FibxError(
@@ -215,7 +208,7 @@ const HEARTBEAT_MS = 10_000;
  * because many clients restart their timeout on each one, and a person looking
  * for their phone takes longer than a minute.
  */
-function trackProgress({ _meta, sendNotification }: Extra) {
+function trackProgress({ _meta, notify }: ServerContext["mcpReq"]) {
 	const progressToken = _meta?.progressToken;
 	if (progressToken === undefined) return { report: () => {}, stop: () => {} };
 
@@ -223,7 +216,7 @@ function trackProgress({ _meta, sendNotification }: Extra) {
 	let message: string | undefined;
 	const send = () => {
 		progress += 1;
-		sendNotification({
+		notify({
 			method: "notifications/progress",
 			params: { progressToken, progress, ...(message ? { message } : {}) },
 		}).catch(() => {

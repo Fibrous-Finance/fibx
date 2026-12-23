@@ -1,12 +1,10 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import type { RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import {
-	CallToolResultSchema,
-	ElicitRequestSchema,
+	Client,
+	InMemoryTransport,
 	type CallToolResult,
 	type ClientCapabilities,
-} from "@modelcontextprotocol/sdk/types.js";
+	type RequestOptions,
+} from "@modelcontextprotocol/client";
 import { createServer, type ServerOptions } from "../mcp/server.js";
 
 interface HostOptions extends Partial<ServerOptions> {
@@ -32,7 +30,7 @@ export async function connectHost({ drawsApps, answer, ...options }: HostOptions
 	const client = new Client({ name: "test-host", version: "0" }, { capabilities });
 	const questions: string[] = [];
 	if (answer) {
-		client.setRequestHandler(ElicitRequestSchema, ({ params }) => {
+		client.setRequestHandler("elicitation/create", ({ params }) => {
 			questions.push(params.message);
 			const action = answer(params.message);
 			return action === "accept" ? { action, content: { confirm: true } } : { action };
@@ -42,14 +40,11 @@ export async function connectHost({ drawsApps, answer, ...options }: HostOptions
 	const [near, far] = InMemoryTransport.createLinkedPair();
 	await Promise.all([server.connect(far), client.connect(near)]);
 
-	const call = async (
+	const call = (
 		name: string,
 		args: Record<string, unknown> = {},
 		options?: RequestOptions
-	): Promise<CallToolResult> =>
-		CallToolResultSchema.parse(
-			await client.callTool({ name, arguments: args }, CallToolResultSchema, options)
-		);
+	): Promise<CallToolResult> => client.callTool({ name, arguments: args }, options);
 
 	return {
 		client,
