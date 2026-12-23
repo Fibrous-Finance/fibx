@@ -4,7 +4,7 @@ import { ErrorCode } from "../../lib/errors.js";
 import { explainError } from "../../lib/explain-error.js";
 import { FakeNetwork, RpcFailure } from "../../testing/network.js";
 import { FakeRelay, WALLET_HASH, type RelayOptions } from "../../testing/relay.js";
-import { FRIEND, resetMachine, WALLET } from "../../testing/wallet.js";
+import { FRIEND, importTestKey, resetMachine, WALLET } from "../../testing/wallet.js";
 import { requireSession, saveSession } from "../auth/session.js";
 import { getChainConfig } from "../chain/constants.js";
 import { encodeTransfer } from "../chain/erc20.js";
@@ -69,7 +69,8 @@ describe("a transaction signed in the user's own wallet", () => {
 				request: {
 					method: "eth_sendTransaction",
 					// All of it: what the policy did not see must not get this far.
-					params: [{ from: WALLET, to: FRIEND, value: "0x5" }],
+					// The gas is advice, and the wallet's to change.
+					params: [{ from: WALLET, to: FRIEND, value: "0x5", gas: expect.any(String) }],
 				},
 			},
 		]);
@@ -100,6 +101,17 @@ describe("a transaction signed in the user's own wallet", () => {
 		await send();
 
 		expect(tried).toEqual([{ from: WALLET, to: FRIEND, value: "0x5" }]);
+	});
+
+	// A wallet that is told nothing estimates for itself, and may leave no room:
+	// the swap then runs out of gas when a pool has moved.
+	it("tells the wallet the gas limit that FibX would sign itself", async () => {
+		await send();
+		importTestKey();
+		await send();
+
+		const [{ gas } = {}] = relay.asked[0]!.request.params;
+		expect(BigInt(gas!)).toBe(network.sent[0]!.gas);
 	});
 
 	// A session holds several chains, and the one the wallet has open need not be

@@ -76,9 +76,9 @@ export async function createSigner(session: Session, chain: ChainConfig): Promis
 					assertWanted(options?.signal);
 					// Before the phone lights up: nobody should approve a
 					// transaction that is known to fail.
-					await estimate(tx);
+					const gas = withHeadroom(await estimate(tx), chain);
 					assertWanted(options?.signal);
-					return submit(tx);
+					return submit(tx, gas);
 				}),
 		};
 	}
@@ -102,8 +102,11 @@ export async function createSigner(session: Session, chain: ChainConfig): Promis
 	};
 }
 
-const withHeadroom = (gas: bigint, { gasMargin }: ChainConfig) =>
-	(gas * BigInt(100 + gasMargin)) / 100n;
+/** The room alone must not make a transaction too big for a block that it fits in. */
+function withHeadroom(gas: bigint, { gasMargin, blockGas }: ChainConfig): bigint {
+	const limit = (gas * BigInt(100 + gasMargin)) / 100n;
+	return blockGas && gas <= blockGas && limit > blockGas ? blockGas : limit;
+}
 
 const estimateFees = (client: PublicClient, { viemChain }: ChainConfig) =>
 	client.estimateFeesPerGas({ type: "eip1559", chain: viemChain });
@@ -378,5 +381,7 @@ async function walletConnectSender(session: Session, account: Address, chain: Ch
 		chain: chain.viemChain,
 		transport: custom(createWalletConnectProvider(session.wcTopic, chain)),
 	});
-	return (tx: TxRequest) => wallet.sendTransaction(tx);
+	// The gas goes along because not every wallet leaves room over its own
+	// estimate. MetaMask leaves none on a network that the user has added.
+	return (tx: TxRequest, gas: bigint) => wallet.sendTransaction({ ...tx, gas });
 }
