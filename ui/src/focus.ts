@@ -6,7 +6,7 @@ import { useLayoutEffect, useRef } from "preact/hooks";
  * `data-action`. A control that is replaced takes the focus with it, and the
  * browser then drops it on the page, where a keyboard has to start over.
  */
-export function useFocusNext(root: RefObject<HTMLElement>): (action: string) => void {
+export function useFocusNext(root: RefObject<HTMLElement | null>): (action: string) => void {
 	const next = useRef<string | null>(null);
 	useLayoutEffect(() => {
 		if (next.current === null) return;
