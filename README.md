@@ -1,5 +1,7 @@
 # FibX
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-fibrous-finance-fibx-e59c1ec9/badge.svg)](https://www.tensorblock.co/mcp/servers/github-fibrous-finance-fibx-e59c1ec9)
+
 Swaps and transfers on **Base, HyperEVM and Monad**, and Aave V3 on Base, from a terminal or from an AI agent. Prices and routes come from [Fibrous](https://fibrous.finance). You sign with your own wallet over WalletConnect, with a wallet held by [Privy](https://privy.io), or with a key on your machine, and a policy file you own limits what any of the three may sign.
 
 [![CI](https://github.com/Fibrous-Finance/fibx/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Fibrous-Finance/fibx/actions/workflows/ci.yml)
